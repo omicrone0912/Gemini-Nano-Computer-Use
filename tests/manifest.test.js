@@ -17,6 +17,8 @@ test('manifest.json enforces strict local-only CSP and required PDF permissions'
   assert.ok(manifest.permissions.includes('downloads'));
   assert.ok(manifest.permissions.includes('tabGroups'));
   assert.ok(manifest.permissions.includes('offscreen'));
+  assert.ok(manifest.permissions.includes('system.cpu'));
+  assert.ok(manifest.permissions.includes('system.memory'));
 });
 
 test('sidepanel.html and offscreen.html contain no inline styles or inline scripts under CSP', () => {

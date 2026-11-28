@@ -16,6 +16,71 @@ const INTEL_INTEGRATED_PATTERN = /uhd\s*graphics|iris|hd\s*graphics|arc\(tm\)\s*
 const AMD_INTEGRATED_PATTERN = /radeon(?:\s*\(tm\)|™|®)?\s*(?:graphics|(?:610|660|680|740|760|780|880|890)m)|vega\s*\d+|renoir|cezanne|rembrandt|phoenix|hawk\s*point|strix/i;
 const APPLE_ARM_INTEGRATED_PATTERN = /apple\s*m\d|apple\s*gpu|adreno|mali/i;
 
+export function inferSoCHardwareFromCpuModel(modelName = '') {
+  const model = String(modelName || '').trim();
+  if (!model) {
+    return { integratedGpu: null, npu: null };
+  }
+
+  let integratedGpu = null;
+  let npu = null;
+
+  // Intel Core Ultra (Meteor Lake / Arrow Lake / Lunar Lake etc.): always has Intel AI Boost NPU; iGPU unless F/KF SKU
+  if (/intel.*core(?:\(tm\))?\s*ultra/i.test(model)) {
+    npu = { available: true, name: 'Intel(R) AI Boost (NPU)' };
+    if (!/\b\d{3,4}k?f\b/i.test(model)) {
+      integratedGpu = { available: true, name: 'Intel(R) Graphics / Arc 内蔵 GPU' };
+    }
+    return { integratedGpu, npu };
+  }
+
+  // Intel Core i3/i5/i7/i9, Core 3/5/7, Pentium, Celeron, Processor N-series: iGPU unless F/KF/X/XE SKU
+  if (
+    /intel.*(?:core(?:\(tm\))?\s*(?:i[3579]|[357])\b|pentium|celeron|processor\s*n\d{2,3})/i.test(model)
+  ) {
+    if (!/\b\d{4,5}(?:kf|f|xe|x)\b/i.test(model)) {
+      integratedGpu = { available: true, name: 'Intel(R) 内蔵 GPU (UHD / Iris Xe)' };
+    }
+    return { integratedGpu, npu };
+  }
+
+  // AMD Ryzen / Ryzen AI
+  if (/amd\s+ryzen/i.test(model)) {
+    const isRyzenAiModel =
+      /amd\s+ryzen(?:\(tm\))?\s+ai\b/i.test(model) ||
+      /(?:7[6789]40|8[6789]4[05]|8[67]00g|2[56789]0)\b/i.test(model);
+    if (isRyzenAiModel) {
+      npu = { available: true, name: 'AMD Ryzen AI (XDNA NPU)' };
+    }
+
+    const isFSeries = /\b[789]\d{3}f\b/i.test(model);
+    const hasApuOrMobileIgpu = /\b\d{4}(?:ge|g|hx|hs|h|u)\b/i.test(model);
+    const isRyzen7000PlusNonF = /\b[789]\d{3}[a-z0-9]*\b/i.test(model) && !isFSeries;
+    if (isRyzenAiModel || hasApuOrMobileIgpu || isRyzen7000PlusNonF) {
+      integratedGpu = { available: true, name: 'AMD Radeon(TM) 内蔵 GPU' };
+    }
+    return { integratedGpu, npu };
+  }
+
+  // Qualcomm Snapdragon X
+  if (/snapdragon.*x\b/i.test(model)) {
+    return {
+      integratedGpu: { available: true, name: 'Qualcomm Adreno 内蔵 GPU' },
+      npu: { available: true, name: 'Qualcomm Hexagon NPU' }
+    };
+  }
+
+  // Apple Silicon (M1/M2/M3/M4...)
+  if (/apple\s*m[1-9]/i.test(model)) {
+    return {
+      integratedGpu: { available: true, name: 'Apple Silicon 内蔵 GPU' },
+      npu: { available: true, name: 'Apple Neural Engine (NPU)' }
+    };
+  }
+
+  return { integratedGpu, npu };
+}
+
 export function classifyGpuAdapter({
   type = '',
   vendor = '',
@@ -92,11 +157,12 @@ async function readWebGpuAdapterEntry(gpuApi, powerPreference) {
   }
 }
 
-function readWebGlRendererInfo(doc) {
+function readSingleWebGlRendererInfo(doc, powerPreference) {
   try {
     const canvas = doc.createElement('canvas');
     if (!canvas || typeof canvas.getContext !== 'function') return null;
-    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    const opts = powerPreference ? { powerPreference } : undefined;
+    const gl = canvas.getContext('webgl2', opts) || canvas.getContext('webgl', opts);
     if (!gl) return null;
 
     let renderer = '';
@@ -120,6 +186,7 @@ function readWebGlRendererInfo(doc) {
 
     if (!renderer && !vendor) return null;
     return {
+      powerPreference: powerPreference || 'default',
       kind: classifyGpuAdapter({ vendor, description: renderer }),
       name: renderer || vendor,
       vendor
@@ -129,23 +196,68 @@ function readWebGlRendererInfo(doc) {
   }
 }
 
-export async function detectInferenceDevices(env = globalThis) {
-  const nav = env?.navigator || {};
-  const rawCores = Number(nav.hardwareConcurrency);
-  const cores = Number.isFinite(rawCores) && rawCores > 0 ? Math.round(rawCores) : null;
-  const rawMemory = Number(nav.deviceMemory);
-  const memoryGb = Number.isFinite(rawMemory) && rawMemory > 0 ? rawMemory : null;
+function readWebGlRendererEntries(doc) {
+  const entries = [];
+  const lowPower = readSingleWebGlRendererInfo(doc, 'low-power');
+  if (lowPower) entries.push(lowPower);
+  const highPerf = readSingleWebGlRendererInfo(doc, 'high-performance');
+  if (highPerf && highPerf.name !== lowPower?.name) {
+    entries.push(highPerf);
+  }
+  return entries;
+}
 
-  const cpuDetailParts = [];
-  if (cores) cpuDetailParts.push(`${cores} スレッド`);
-  if (memoryGb) cpuDetailParts.push(`${memoryGb}GB RAM`);
+export async function detectInferenceDevices(
+  env = globalThis,
+  { systemCpuInfo = null, systemMemoryInfo = null } = {}
+) {
+  const nav = env?.navigator || {};
+  const chromeApi = env?.chrome || globalThis.chrome;
+
+  let cpuSys = systemCpuInfo;
+  if (!cpuSys && typeof chromeApi?.system?.cpu?.getInfo === 'function') {
+    try {
+      cpuSys = await chromeApi.system.cpu.getInfo();
+    } catch {
+      cpuSys = null;
+    }
+  }
+
+  let memSys = systemMemoryInfo;
+  if (!memSys && typeof chromeApi?.system?.memory?.getInfo === 'function') {
+    try {
+      memSys = await chromeApi.system.memory.getInfo();
+    } catch {
+      memSys = null;
+    }
+  }
+
+  const cpuModelName = String(cpuSys?.modelName || '').trim();
+  const rawCores = Number(cpuSys?.numOfProcessors || nav.hardwareConcurrency);
+  const cores = Number.isFinite(rawCores) && rawCores > 0 ? Math.round(rawCores) : null;
+  const sysMemGb =
+    Number.isFinite(Number(memSys?.capacity)) && Number(memSys.capacity) > 0
+      ? Math.round(Number(memSys.capacity) / (1024 ** 3))
+      : null;
+  const rawNavMem = Number(nav.deviceMemory);
+  const memoryGb = sysMemGb || (Number.isFinite(rawNavMem) && rawNavMem > 0 ? rawNavMem : null);
+
+  const cpuSpecParts = [];
+  if (cores) cpuSpecParts.push(`${cores} スレッド`);
+  if (memoryGb) cpuSpecParts.push(`${memoryGb}GB RAM`);
+  const cpuDisplayName = cpuModelName
+    ? `${cpuModelName}${cpuSpecParts.length > 0 ? ` (${cpuSpecParts.join(' / ')})` : ''}`
+    : cpuSpecParts.length > 0
+      ? cpuSpecParts.join(' / ')
+      : '標準 CPU';
 
   const devices = {
     cpu: {
       available: true,
       cores,
       memoryGb,
-      name: cpuDetailParts.length > 0 ? cpuDetailParts.join(' / ') : '標準 CPU',
+      modelName: cpuModelName,
+      name: cpuDisplayName,
       detail: 'すべての環境で利用可能'
     },
     gpu_integrated: {
@@ -198,14 +310,17 @@ export async function detectInferenceDevices(env = globalThis) {
   }
 
   if (typeof env?.document?.createElement === 'function') {
-    const glInfo = readWebGlRendererInfo(env.document);
-    if (glInfo && glInfo.kind !== 'software') {
+    const glEntries = readWebGlRendererEntries(env.document);
+    for (const glInfo of glEntries) {
+      if (!glInfo || glInfo.kind === 'software') continue;
       const slot =
         glInfo.kind === 'gpu_pcie' || glInfo.kind === 'gpu_integrated'
           ? glInfo.kind
-          : !devices.gpu_pcie.available && !devices.gpu_integrated.available
+          : glInfo.powerPreference === 'low-power' && !devices.gpu_integrated.available
             ? 'gpu_integrated'
-            : null;
+            : !devices.gpu_pcie.available && !devices.gpu_integrated.available
+              ? 'gpu_integrated'
+              : null;
       if (slot) {
         if (!devices[slot].available) {
           devices[slot] = {
@@ -220,6 +335,7 @@ export async function detectInferenceDevices(env = globalThis) {
     }
   }
 
+  let webnnNpuAvailable = false;
   if (typeof nav?.ml?.createContext === 'function') {
     try {
       const ctx = await nav.ml.createContext({ deviceType: 'npu' });
@@ -228,6 +344,7 @@ export async function detectInferenceDevices(env = globalThis) {
       } catch {
         // Ignore context destroy errors
       }
+      webnnNpuAvailable = true;
       devices.npu = {
         available: true,
         name: 'WebNN NPU',
@@ -238,6 +355,30 @@ export async function detectInferenceDevices(env = globalThis) {
         available: false,
         name: '',
         detail: 'NPU ハードウェアまたは対応ドライバが検出されませんでした'
+      };
+    }
+  }
+
+  const socHardware = inferSoCHardwareFromCpuModel(cpuModelName);
+  if (socHardware.integratedGpu?.available && !devices.gpu_integrated.available) {
+    devices.gpu_integrated = {
+      available: true,
+      name: socHardware.integratedGpu.name,
+      detail: 'CPU 搭載内蔵 GPU を検出（Windows の主GPU設定によりブラウザ描画は別GPU優先の場合あり）'
+    };
+  }
+  if (socHardware.npu?.available) {
+    if (webnnNpuAvailable) {
+      devices.npu = {
+        available: true,
+        name: socHardware.npu.name,
+        detail: 'ハードウェア検出済み（WebNN NPU API も利用可能）'
+      };
+    } else {
+      devices.npu = {
+        available: true,
+        name: socHardware.npu.name,
+        detail: 'CPU 搭載 NPU を検出（WebNN API を使う場合は chrome://flags/#web-machine-learning-neural-network を有効化）'
       };
     }
   }

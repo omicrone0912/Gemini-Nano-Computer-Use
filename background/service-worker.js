@@ -697,7 +697,8 @@ function createOffscreenNanoAdapter() {
       qwenModel,
       qwenEndpoint,
       inferenceEngine,
-      deviceDetection = null
+      deviceDetection = null,
+      systemHardware = null
     }) {
       await ensureOffscreenDocument();
       const res = await chrome.runtime.sendMessage({
@@ -710,7 +711,8 @@ function createOffscreenNanoAdapter() {
         qwenModel,
         qwenEndpoint,
         inferenceEngine,
-        deviceDetection
+        deviceDetection,
+        systemHardware
       });
       if (!res?.ok) {
         throw new Error(res?.error || 'Offscreen AI の初期化に失敗しました。');
@@ -1003,6 +1005,17 @@ async function startBackgroundRun({ tabId = null, startUrl = '', goal, settings 
       : merged.useQwenFallback
         ? 'auto'
         : 'nano');
+  let systemHardware = null;
+  if (!merged.deviceDetection) {
+    const [cpuInfo, memoryInfo] = await Promise.all([
+      chrome.system?.cpu?.getInfo?.().catch(() => null) ?? Promise.resolve(null),
+      chrome.system?.memory?.getInfo?.().catch(() => null) ?? Promise.resolve(null)
+    ]);
+    if (cpuInfo || memoryInfo) {
+      systemHardware = { cpuInfo, memoryInfo };
+    }
+  }
+
   try {
     await nanoAdapter.initialize({
       useVision: merged.useVision,
@@ -1012,7 +1025,8 @@ async function startBackgroundRun({ tabId = null, startUrl = '', goal, settings 
       qwenModel: merged.qwenModel,
       qwenEndpoint: merged.qwenEndpoint,
       inferenceEngine: merged.inferenceEngine,
-      deviceDetection: merged.deviceDetection || null
+      deviceDetection: merged.deviceDetection || null,
+      systemHardware
     });
   } catch (error) {
     return {

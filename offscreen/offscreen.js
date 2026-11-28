@@ -27,7 +27,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           };
 
           let result;
-          const deviceDetection = message.deviceDetection || (await detectInferenceDevices(globalThis));
+          const deviceDetection =
+            message.deviceDetection ||
+            (await detectInferenceDevices(globalThis, {
+              systemCpuInfo: message.systemHardware?.cpuInfo || null,
+              systemMemoryInfo: message.systemHardware?.memoryInfo || null
+            }));
           if (message.provider === 'qwen_local') {
             await nanoClient.destroy().catch(() => {});
             const qwenClient = new QwenLocalClient({

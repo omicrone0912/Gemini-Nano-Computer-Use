@@ -5,6 +5,7 @@ import {
   classifyGpuAdapter,
   computeOptimalCpuThreads,
   detectInferenceDevices,
+  inferSoCHardwareFromCpuModel,
   resolveInferenceExecution
 } from '../shared/inference-device.js';
 
@@ -17,8 +18,82 @@ test('classifyGpuAdapter differentiates PCIe GPU, integrated GPU, and software r
   assert.equal(classifyGpuAdapter({ description: 'AMD Radeon RX 7800 XT' }), 'gpu_pcie');
   assert.equal(classifyGpuAdapter({ description: 'Intel(R) Arc(TM) A770 Graphics' }), 'gpu_pcie');
   assert.equal(classifyGpuAdapter({ vendor: 'intel', description: 'Intel(R) Iris(R) Xe Graphics' }), 'gpu_integrated');
+  assert.equal(classifyGpuAdapter({ vendor: 'intel', description: 'Intel(R) Graphics' }), 'gpu_integrated');
   assert.equal(classifyGpuAdapter({ description: 'AMD Radeon(TM) 780M Graphics' }), 'gpu_integrated');
   assert.equal(classifyGpuAdapter({ description: 'Apple M3' }), 'gpu_integrated');
+});
+
+test('inferSoCHardwareFromCpuModel accurately infers integrated GPU and NPU from CPU models', () => {
+  const ultra265 = inferSoCHardwareFromCpuModel('Intel(R) Core(TM) Ultra 7 265');
+  assert.equal(ultra265.integratedGpu.available, true);
+  assert.equal(ultra265.npu.available, true);
+  assert.match(ultra265.npu.name, /AI Boost/);
+
+  const ultra265KF = inferSoCHardwareFromCpuModel('Intel(R) Core(TM) Ultra 7 265KF');
+  assert.equal(ultra265KF.integratedGpu, null);
+  assert.equal(ultra265KF.npu.available, true);
+
+  const core14700K = inferSoCHardwareFromCpuModel('Intel(R) Core(TM) i7-14700K');
+  assert.equal(core14700K.integratedGpu.available, true);
+  assert.equal(core14700K.npu, null);
+
+  const core14700KF = inferSoCHardwareFromCpuModel('Intel(R) Core(TM) i7-14700KF');
+  assert.equal(core14700KF.integratedGpu, null);
+
+  const ryzenAi = inferSoCHardwareFromCpuModel('AMD Ryzen AI 9 HX 370');
+  assert.equal(ryzenAi.integratedGpu.available, true);
+  assert.equal(ryzenAi.npu.available, true);
+
+  const ryzen5800X = inferSoCHardwareFromCpuModel('AMD Ryzen 7 5800X 8-Core Processor');
+  assert.equal(ryzen5800X.integratedGpu, null);
+  assert.equal(ryzen5800X.npu, null);
+
+  const appleM3 = inferSoCHardwareFromCpuModel('Apple M3 Pro');
+  assert.equal(appleM3.integratedGpu.available, true);
+  assert.equal(appleM3.npu.available, true);
+});
+
+test('detectInferenceDevices detects integrated GPU and NPU on dual-GPU Intel Core Ultra PCs even when WebGPU returns RTX only and WebNN is disabled', async () => {
+  const mockEnv = {
+    navigator: {
+      hardwareConcurrency: 20,
+      deviceMemory: 8,
+      gpu: {
+        async requestAdapter() {
+          // Simulates Windows Chrome returning discrete GPU for both low-power and high-performance
+          return { info: { vendor: 'nvidia', description: 'NVIDIA GeForce RTX 5070', type: 'discrete GPU' } };
+        }
+      }
+      // navigator.ml absent (WebNN flag default off)
+    },
+    chrome: {
+      system: {
+        cpu: {
+          async getInfo() {
+            return { modelName: 'Intel(R) Core(TM) Ultra 7 265', numOfProcessors: 20 };
+          }
+        },
+        memory: {
+          async getInfo() {
+            return { capacity: 32 * 1024 ** 3 };
+          }
+        }
+      }
+    }
+  };
+
+  const detection = await detectInferenceDevices(mockEnv);
+  assert.equal(detection.recommendedEngine, INFERENCE_ENGINES.GPU_PCIE);
+  assert.equal(detection.devices.cpu.available, true);
+  assert.equal(detection.devices.cpu.cores, 20);
+  assert.equal(detection.devices.cpu.memoryGb, 32);
+  assert.match(detection.devices.cpu.name, /Intel\(R\) Core\(TM\) Ultra 7 265/);
+  assert.equal(detection.devices.gpu_pcie.available, true);
+  assert.match(detection.devices.gpu_pcie.name, /RTX 5070/);
+  assert.equal(detection.devices.gpu_integrated.available, true);
+  assert.match(detection.devices.gpu_integrated.name, /Intel/);
+  assert.equal(detection.devices.npu.available, true);
+  assert.match(detection.devices.npu.name, /Intel\(R\) AI Boost/);
 });
 
 test('detectInferenceDevices identifies dual-GPU + WebNN NPU and recommends PCIe GPU', async () => {

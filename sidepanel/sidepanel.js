@@ -18,8 +18,11 @@ import {
   QWEN_DEFAULT_ENDPOINT,
   QWEN_DEFAULT_MODEL,
   QwenLocalClient,
+  buildOpenVinoLauncherBatPayload,
+  buildOpenVinoLauncherZipPayload,
   buildQwenInstallerBatPayload,
   buildQwenInstallerZipPayload,
+  generateOpenVinoPowerShellOneLiner,
   generateQwenPowerShellOneLiner,
   resolveAiProvider,
   startMonitoredChromeDownload
@@ -476,7 +479,28 @@ async function downloadQwenInstaller({ asZip = false } = {}) {
   activeQwenDownloadCleanup = null;
 
   const model = els.qwenModelSelect.value || QWEN_DEFAULT_MODEL;
-  const payload = asZip ? buildQwenInstallerZipPayload(model) : buildQwenInstallerBatPayload(model);
+  const resolvedEngine = resolveInferenceExecution({
+    requestedEngine: els.inferenceEngineSelect?.value || INFERENCE_ENGINES.AUTO,
+    detection: detectedHardware
+  });
+  const isOpenVino =
+    resolvedEngine.requiresOpenVino ||
+    qwenAvailability?.status === 'needs_npu_runtime' ||
+    qwenAvailability?.status === 'device_missing';
+  const targetDevice = resolvedEngine.openvinoDevice || qwenAvailability?.activeDevice || 'NPU';
+
+  const payload = isOpenVino
+    ? asZip
+      ? buildOpenVinoLauncherZipPayload(model, targetDevice)
+      : buildOpenVinoLauncherBatPayload(model, targetDevice)
+    : asZip
+      ? buildQwenInstallerZipPayload(model)
+      : buildQwenInstallerBatPayload(model);
+
+  const batFileLabel = isOpenVino ? 'start-openvino-npu.bat' : 'install-qwen25vl.bat';
+  const setupSummary = isOpenVino
+    ? `OpenVINO (${targetDevice}) サーバーと ${model} の起動が完了します（外部 GPU は使われません）。`
+    : `Ollama と ${model} の設定・取得が自動で完了します（完了すると自動で切り替わります）。`;
 
   if (chrome.downloads?.download) {
     try {
@@ -501,8 +525,8 @@ async function downloadQwenInstaller({ asZip = false } = {}) {
         onComplete: ({ downloadId }) => {
           lastCompletedQwenDownloadId = downloadId;
           const runGuidance = asZip
-            ? `「${payload.filename}」を保存しました。ZIP を展開して中の「install-qwen25vl.bat」をダブルクリックすると Ollama と ${model} の設定・取得が自動で完了します（完了すると自動で切り替わります）。`
-            : `「${payload.filename}」を保存しました。ダブルクリックで実行すると Ollama と ${model} の設定・取得が自動で完了します（完了すると自動で切り替わります）。`;
+            ? `「${payload.filename}」を保存しました。ZIP を展開して中の「${batFileLabel}」をダブルクリックすると ${setupSummary}`
+            : `「${payload.filename}」を保存しました。ダブルクリックで実行すると ${setupSummary}`;
           setQwenHint(runGuidance, { tone: 'ok', showFolder: true });
           startQwenPoll();
         },
@@ -544,7 +568,7 @@ async function downloadQwenInstaller({ asZip = false } = {}) {
 
   triggerAnchorFileDownload(payload.dataUrl, payload.filename);
   setQwenHint(
-    `「${payload.filename}」のダウンロードを開始しました。実行すると Ollama と ${model} の導入が完了します。`,
+    `「${payload.filename}」のダウンロードを開始しました。実行すると ${setupSummary}`,
     { tone: 'ok' }
   );
   startQwenPoll();
@@ -590,14 +614,16 @@ async function refreshQwenAvailability() {
 
   qwenClient.configure({
     endpoint: QWEN_DEFAULT_ENDPOINT,
-    model: els.qwenModelSelect.value || QWEN_DEFAULT_MODEL
+    model: els.qwenModelSelect.value || QWEN_DEFAULT_MODEL,
+    inferenceEngine: els.inferenceEngineSelect?.value || INFERENCE_ENGINES.AUTO,
+    deviceDetection: detectedHardware
   });
 
   els.qwenStatusDot.className = 'status-dot';
-  els.qwenStatusText.textContent = 'ローカル Ollama / Qwen 2.5 VL を確認中...';
+  els.qwenStatusText.textContent = 'ローカル推論エンジン / Qwen 2.5 VL を確認中...';
 
   qwenAvailability = await qwenClient.checkAvailability();
-  const { status, message, model } = qwenAvailability;
+  const { status, message, model, activeDevice } = qwenAvailability;
   els.qwenStatusText.textContent = message;
 
   if (status === 'available') {
@@ -611,6 +637,11 @@ async function refreshQwenAvailability() {
     els.installQwenBtn.textContent = `1ステップで取得 (${model})`;
     els.installQwenBtn.disabled = false;
     clearQwenHint();
+  } else if (status === 'needs_npu_runtime' || status === 'device_missing') {
+    els.qwenStatusDot.className = 'status-dot error';
+    els.installQwenBtn.textContent =
+      activeDevice === 'GPU' ? '内蔵GPUランタイム (.bat) をDL' : 'NPUランタイム (.bat) をDL';
+    els.installQwenBtn.disabled = false;
   } else {
     els.qwenStatusDot.className = 'status-dot error';
     els.installQwenBtn.textContent = '1ステップ導入 (.bat) をDL';
@@ -658,12 +689,18 @@ async function refreshAvailability() {
 
   if (qwenAlways && qwenReady) {
     els.statusDot.classList.add('ok');
-    els.statusText.textContent = `Qwen 2.5 VL (${qwenClient.model} / ローカル) を優先使用します`;
+    const devSuffix =
+      qwenRes?.backend === 'openvino'
+        ? ` / OpenVINO ${qwenRes.activeDevice || 'NPU'}`
+        : ` / ${INFERENCE_ENGINE_LABELS[qwenRes?.effectiveEngine] || 'ローカル'}`;
+    els.statusText.textContent = `Qwen 2.5 VL (${qwenClient.model}${devSuffix}) を優先使用します`;
     els.setupGuide.classList.add('hidden');
   } else if (qwenAlways) {
     els.statusDot.className = 'status-dot';
     els.statusText.textContent =
-      'Qwen 2.5 VL（常に優先）が選択されています。右上の設定 (⚙) から導入・起動してください。';
+      qwenRes?.status === 'needs_npu_runtime' || qwenRes?.status === 'device_missing'
+        ? qwenRes.message
+        : 'Qwen 2.5 VL（常に優先）が選択されています。右上の設定 (⚙) から導入・起動してください。';
     els.openSettingsFromStatusBtn.classList.remove('hidden');
     els.setupGuide.classList.add('hidden');
   } else if (status === 'available') {
@@ -675,7 +712,9 @@ async function refreshAvailability() {
     }
   } else if (qwenReady) {
     els.statusDot.classList.add('ok');
-    els.statusText.textContent = `Qwen 2.5 VL (${qwenClient.model} / ローカル) が利用可能です（Gemini Nano 代替）`;
+    const devSuffix =
+      qwenRes?.backend === 'openvino' ? ` / OpenVINO ${qwenRes.activeDevice || 'NPU'}` : ' / ローカル';
+    els.statusText.textContent = `Qwen 2.5 VL (${qwenClient.model}${devSuffix}) が利用可能です（Gemini Nano 代替）`;
     els.setupGuide.classList.add('hidden');
   } else if (status === 'downloadable' || status === 'downloading') {
     els.statusText.textContent = message;
@@ -1489,6 +1528,7 @@ els.inferenceEngineSelect.addEventListener('change', async () => {
     deviceDetection: detectedHardware
   });
   await saveSettings();
+  await refreshAvailability();
 });
 els.redetectDeviceBtn.addEventListener('click', refreshDetectedHardware);
 els.useVisionCheckbox.addEventListener('change', saveSettings);
@@ -1515,11 +1555,24 @@ els.recheckQwenBtn.addEventListener('click', refreshAvailability);
 
 els.copyQwenCmdBtn.addEventListener('click', async () => {
   const model = els.qwenModelSelect.value || QWEN_DEFAULT_MODEL;
-  const cmd = generateQwenPowerShellOneLiner(model);
+  const resolvedEngine = resolveInferenceExecution({
+    requestedEngine: els.inferenceEngineSelect?.value || INFERENCE_ENGINES.AUTO,
+    detection: detectedHardware
+  });
+  const isOpenVino =
+    resolvedEngine.requiresOpenVino ||
+    qwenAvailability?.status === 'needs_npu_runtime' ||
+    qwenAvailability?.status === 'device_missing';
+  const targetDevice = resolvedEngine.openvinoDevice || qwenAvailability?.activeDevice || 'NPU';
+  const cmd = isOpenVino
+    ? generateOpenVinoPowerShellOneLiner(model, targetDevice)
+    : generateQwenPowerShellOneLiner(model);
   try {
     await navigator.clipboard.writeText(cmd);
     setQwenHint(
-      'PowerShell 用の1行導入コマンドをコピーしました。PowerShell に貼り付けて Enter を押すだけで Ollama と Qwen 2.5 VL の導入が完了します。',
+      isOpenVino
+        ? `PowerShell 用の OpenVINO (${targetDevice}) 起動コマンドをコピーしました。PowerShell に貼り付けて Enter を押すと外部 GPU を使わず ${targetDevice} で推論サーバーが起動します。`
+        : 'PowerShell 用の1行導入コマンドをコピーしました。PowerShell に貼り付けて Enter を押すだけで Ollama と Qwen 2.5 VL の導入が完了します。',
       { tone: 'ok' }
     );
     startQwenPoll();
@@ -2177,4 +2230,5 @@ await loadSettings();
 await syncViewerInterceptConfig();
 await loadFlowPresets();
 await restorePanelAndRunState();
-await Promise.all([refreshAvailability(), refreshDetectedHardware()]);
+await refreshDetectedHardware();
+await refreshAvailability();

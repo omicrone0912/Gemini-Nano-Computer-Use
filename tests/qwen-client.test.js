@@ -4,11 +4,16 @@ import { INFERENCE_ENGINES, QWEN_USAGE_MODES } from '../shared/constants.js';
 import { readZipEntries } from '../shared/office-parser.js';
 import { base64ToUint8Array } from '../shared/pdf-parser.js';
 import {
+  OPENVINO_DEFAULT_ENDPOINT,
+  OPENVINO_LAUNCHER_BAT_FILENAME,
+  OPENVINO_LAUNCHER_ZIP_FILENAME,
   QWEN_DEFAULT_ENDPOINT,
   QWEN_DEFAULT_MODEL,
   QWEN_INSTALLER_BAT_FILENAME,
   QWEN_INSTALLER_ZIP_FILENAME,
   QwenLocalClient,
+  buildOpenVinoLauncherBatPayload,
+  buildOpenVinoLauncherZipPayload,
   buildQwenInstallerBatPayload,
   buildQwenInstallerZipPayload,
   generateQwenPowerShellOneLiner,
@@ -376,4 +381,104 @@ test('QwenLocalClient applies inferenceEngine Ollama options (num_gpu / num_thre
   const gpuRes = await client.decideAction({ promptText: 'test' });
   assert.equal(bodies[1].options.num_gpu, -1);
   assert.equal(gpuRes.usage.inferenceEngine, INFERENCE_ENGINES.GPU_PCIE);
+});
+
+test('QwenLocalClient routes NPU and dual-GPU iGPU exclusively to OpenVINO runtime and never falls back to external GPU', async () => {
+  const dualGpuDetection = {
+    recommendedEngine: INFERENCE_ENGINES.GPU_PCIE,
+    devices: {
+      cpu: { available: true, cores: 20 },
+      gpu_integrated: { available: true, name: 'Intel(R) Graphics' },
+      gpu_pcie: { available: true, name: 'NVIDIA GeForce RTX 5070' },
+      npu: { available: true, name: 'Intel(R) AI Boost (NPU)' }
+    }
+  };
+
+  // Case 1: OpenVINO runtime down -> returns needs_npu_runtime and initialize throws instead of calling 11434
+  const calledUrlsWhenDown = [];
+  const downClient = new QwenLocalClient({
+    model: 'qwen2.5vl:3b',
+    inferenceEngine: INFERENCE_ENGINES.NPU,
+    deviceDetection: dualGpuDetection,
+    fetchImpl: async (url) => {
+      calledUrlsWhenDown.push(url);
+      throw new Error('ECONNREFUSED');
+    }
+  });
+  const downAvail = await downClient.checkAvailability();
+  assert.equal(downAvail.status, 'needs_npu_runtime');
+  assert.equal(downAvail.backend, 'openvino');
+  assert.equal(downAvail.activeDevice, 'NPU');
+  assert.ok(calledUrlsWhenDown.every((u) => u.startsWith(OPENVINO_DEFAULT_ENDPOINT)));
+  await assert.rejects(() => downClient.initialize({ useVision: true }), /OpenVINO/);
+
+  // Case 2: OpenVINO runtime active with NPU & GPU -> routes /api/tags and /api/chat strictly to 127.0.0.1:11435
+  const requests = [];
+  const ovClient = new QwenLocalClient({
+    model: 'qwen2.5vl:3b',
+    inferenceEngine: INFERENCE_ENGINES.NPU,
+    deviceDetection: dualGpuDetection,
+    fetchImpl: async (url, init = {}) => {
+      requests.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      if (url.endsWith('/api/tags')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            backend: 'openvino_genai',
+            devices: ['CPU', 'GPU', 'NPU'],
+            models: [{ name: 'qwen2.5vl:3b' }]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          backend: 'openvino_genai',
+          device: requests.at(-1).body.options.device,
+          message: { content: JSON.stringify({ thought: 'NPUで実行', action: 'done', message: '完了' }) }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+  });
+
+  const avail = await ovClient.checkAvailability();
+  assert.equal(avail.status, 'available');
+  assert.equal(avail.backend, 'openvino');
+  assert.equal(avail.activeDevice, 'NPU');
+
+  const initRes = await ovClient.initialize({ useVision: true });
+  assert.equal(initRes.backend, 'openvino');
+  assert.equal(initRes.activeDevice, 'NPU');
+  assert.equal(initRes.apiVariant, 'OpenVinoQwen25VL');
+
+  const npuAction = await ovClient.decideAction({ promptText: 'NPUテスト' });
+  const chatReq = requests.find((r) => r.url.endsWith('/api/chat'));
+  assert.ok(chatReq.url.startsWith(OPENVINO_DEFAULT_ENDPOINT));
+  assert.equal(chatReq.body.options.device, 'NPU');
+  assert.equal(chatReq.body.options.num_gpu, undefined);
+  assert.equal(npuAction.usage.backend, 'openvino');
+  assert.equal(npuAction.usage.activeDevice, 'NPU');
+
+  // Case 3: Dual-GPU iGPU also routes to OpenVINO with device=GPU (never Ollama CUDA)
+  ovClient.configure({ inferenceEngine: INFERENCE_ENGINES.GPU_INTEGRATED });
+  const igpuAction = await ovClient.decideAction({ promptText: 'iGPUテスト' });
+  const igpuReq = requests.at(-1);
+  assert.ok(igpuReq.url.startsWith(OPENVINO_DEFAULT_ENDPOINT));
+  assert.equal(igpuReq.body.options.device, 'GPU');
+  assert.equal(igpuAction.usage.activeDevice, 'GPU');
+});
+
+test('buildOpenVinoLauncherBatPayload and buildOpenVinoLauncherZipPayload emit valid NPU runtime assets', async () => {
+  const batPayload = buildOpenVinoLauncherBatPayload('qwen2.5vl:3b', 'NPU');
+  assert.equal(batPayload.filename, OPENVINO_LAUNCHER_BAT_FILENAME);
+  assert.ok(batPayload.batSource.includes('\r\n'));
+  assert.match(batPayload.batSource, /--device NPU/);
+  assert.match(batPayload.batSource, /openvino-genai/);
+
+  const zipPayload = buildOpenVinoLauncherZipPayload('qwen2.5vl:3b', 'NPU');
+  assert.equal(zipPayload.filename, OPENVINO_LAUNCHER_ZIP_FILENAME);
+  const entries = await readZipEntries(zipPayload.bytes);
+  assert.ok(entries.has(OPENVINO_LAUNCHER_BAT_FILENAME));
+  assert.ok(entries.has('README.txt'));
 });

@@ -234,13 +234,47 @@ test('resolveInferenceExecution maps selected engines to Ollama options and miss
     requestedEngine: INFERENCE_ENGINES.GPU_PCIE,
     detection: igpuDetection
   });
+  assert.equal(missingPcieRes.backend, 'ollama');
+  assert.equal(missingPcieRes.requiresOpenVino, false);
   assert.deepEqual(missingPcieRes.ollamaOptions, { num_gpu: -1 });
   assert.match(missingPcieRes.warning, /PCIe GPU が未検出/);
 
-  const npuFallbackGpu = resolveInferenceExecution({
+  const npuRes = resolveInferenceExecution({
     requestedEngine: INFERENCE_ENGINES.NPU,
     detection: igpuDetection
   });
-  assert.deepEqual(npuFallbackGpu.ollamaOptions, { num_gpu: -1 });
-  assert.match(npuFallbackGpu.warning, /NPU が未検出/);
+  assert.equal(npuRes.backend, 'openvino');
+  assert.equal(npuRes.openvinoDevice, 'NPU');
+  assert.equal(npuRes.requiresOpenVino, true);
+  assert.equal(npuRes.ollamaOptions.num_gpu, 0);
+  assert.match(npuRes.warning, /NPU が未検出/);
+
+  const dualGpuDetection = {
+    recommendedEngine: INFERENCE_ENGINES.GPU_PCIE,
+    devices: {
+      cpu: { available: true, cores: 20 },
+      gpu_integrated: { available: true, name: 'Intel(R) Graphics' },
+      gpu_pcie: { available: true, name: 'NVIDIA GeForce RTX 5070' },
+      npu: { available: true, name: 'Intel(R) AI Boost (NPU)' }
+    }
+  };
+
+  const dualGpuNpu = resolveInferenceExecution({
+    requestedEngine: INFERENCE_ENGINES.NPU,
+    detection: dualGpuDetection
+  });
+  assert.equal(dualGpuNpu.backend, 'openvino');
+  assert.equal(dualGpuNpu.openvinoDevice, 'NPU');
+  assert.equal(dualGpuNpu.requiresOpenVino, true);
+  assert.equal(dualGpuNpu.ollamaOptions.num_gpu, 0);
+  assert.equal(dualGpuNpu.warning, '');
+
+  const dualGpuIgpu = resolveInferenceExecution({
+    requestedEngine: INFERENCE_ENGINES.GPU_INTEGRATED,
+    detection: dualGpuDetection
+  });
+  assert.equal(dualGpuIgpu.backend, 'openvino');
+  assert.equal(dualGpuIgpu.openvinoDevice, 'GPU');
+  assert.equal(dualGpuIgpu.requiresOpenVino, true);
+  assert.equal(dualGpuIgpu.ollamaOptions.num_gpu, 0);
 });

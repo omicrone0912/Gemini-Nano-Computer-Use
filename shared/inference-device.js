@@ -1,5 +1,7 @@
 import { INFERENCE_ENGINES } from './constants.js';
 
+export const OPENVINO_DEFAULT_ENDPOINT = 'http://127.0.0.1:11435';
+
 export const INFERENCE_ENGINE_LABELS = Object.freeze({
   [INFERENCE_ENGINES.AUTO]: '自動選択',
   [INFERENCE_ENGINES.CPU]: 'CPU',
@@ -417,36 +419,58 @@ export function resolveInferenceExecution({
       : requested;
 
   const cpuThreads = computeOptimalCpuThreads(detection?.devices?.cpu?.cores);
-  const hasAnyGpu = Boolean(
-    detection?.devices?.gpu_pcie?.available || detection?.devices?.gpu_integrated?.available
-  );
+  const hasDiscreteGpu = Boolean(detection?.devices?.gpu_pcie?.available);
 
   switch (effectiveEngine) {
     case INFERENCE_ENGINES.CPU:
       return {
         requestedEngine: requested,
         effectiveEngine,
+        backend: 'ollama',
+        openvinoDevice: 'CPU',
+        requiresOpenVino: false,
         ollamaOptions: { num_gpu: 0, num_thread: cpuThreads },
-        note: `Qwen 2.5 VL (Ollama) を CPU 専用 (num_gpu=0 / ${cpuThreads} スレッド) で推論します。`,
+        note: `Qwen 2.5 VL (Ollama) を CPU 専用 (num_gpu=0 / ${cpuThreads} スレッド) で推論します（外部 GPU は使用しません）。`,
         warning: ''
       };
     case INFERENCE_ENGINES.GPU_PCIE:
       return {
         requestedEngine: requested,
         effectiveEngine,
+        backend: 'ollama',
+        openvinoDevice: null,
+        requiresOpenVino: false,
         ollamaOptions: { num_gpu: -1 },
-        note: 'Qwen 2.5 VL (Ollama) で PCIe GPU へのフルオフロード (num_gpu=-1) を優先します。',
+        note: 'Qwen 2.5 VL (Ollama) で PCIe 外部 GPU へのフルオフロード (num_gpu=-1) を使用します。',
         warning:
           detection && !detection.devices?.gpu_pcie?.available
             ? 'ブラウザから PCIe GPU が未検出です。Ollama 側で認識できない場合は CPU または内蔵 GPU にフォールバックします。'
             : ''
       };
     case INFERENCE_ENGINES.GPU_INTEGRATED:
+      if (hasDiscreteGpu) {
+        return {
+          requestedEngine: requested,
+          effectiveEngine,
+          backend: 'openvino',
+          openvinoDevice: 'GPU',
+          requiresOpenVino: true,
+          ollamaOptions: { num_gpu: 0, num_thread: cpuThreads },
+          note: '外部 GPU (PCIe) との併用環境で CPU内蔵 GPU を明示的に使うため、OpenVINO ローカルランタイム (127.0.0.1:11435 / device=GPU) を使用します。',
+          warning:
+            detection && !detection.devices?.gpu_integrated?.available
+              ? 'CPU内蔵 GPU が未検出のため、OpenVINO ランタイムで実行できない場合があります。'
+              : ''
+        };
+      }
       return {
         requestedEngine: requested,
         effectiveEngine,
+        backend: 'ollama',
+        openvinoDevice: 'GPU',
+        requiresOpenVino: false,
         ollamaOptions: { num_gpu: -1 },
-        note: 'Qwen 2.5 VL (Ollama) で CPU内蔵 GPU へのオフロード (num_gpu=-1) を試みます（非対応バックエンド時は自動フォールバック）。',
+        note: 'Qwen 2.5 VL で CPU内蔵 GPU（OpenVINO 起動時は OpenVINO GPU、未起動時は Ollama GPU オフロード）を使用します。',
         warning:
           detection && !detection.devices?.gpu_integrated?.available
             ? 'ブラウザから CPU内蔵 GPU が未検出です。対応バックエンドが見つからない場合は CPU で実行されます。'
@@ -456,17 +480,23 @@ export function resolveInferenceExecution({
       return {
         requestedEngine: requested,
         effectiveEngine,
-        ollamaOptions: hasAnyGpu ? { num_gpu: -1 } : { num_gpu: 0, num_thread: cpuThreads },
-        note: `NPU モードが選択されています。なお Ollama (Qwen 2.5 VL) は NPU 直接オフロード未対応のため、${hasAnyGpu ? 'GPU' : 'CPU'} 設定で安全にフォールバック実行します。`,
+        backend: 'openvino',
+        openvinoDevice: 'NPU',
+        requiresOpenVino: true,
+        ollamaOptions: { num_gpu: 0, num_thread: cpuThreads },
+        note: 'NPU 専用ランタイム (OpenVINO GenAI / 127.0.0.1:11435 / device=NPU) を使用して Intel AI Boost 等の NPU で推論します（外部 GPU は使用しません）。',
         warning:
           detection && !detection.devices?.npu?.available
-            ? 'ブラウザから NPU が未検出です（Chrome フラグ未有効または NPU 非搭載の可能性があります）。'
+            ? 'NPU が未検出です（Intel AI Boost / Ryzen AI 非搭載またはドライバ未導入の可能性があります）。'
             : ''
       };
     default:
       return {
         requestedEngine: requested,
         effectiveEngine: INFERENCE_ENGINES.CPU,
+        backend: 'ollama',
+        openvinoDevice: 'CPU',
+        requiresOpenVino: false,
         ollamaOptions: { num_gpu: 0, num_thread: cpuThreads },
         note: `Qwen 2.5 VL (Ollama) を CPU モード (num_gpu=0 / ${cpuThreads} スレッド) で推論します。`,
         warning: ''

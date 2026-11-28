@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gemini Nano Computer Use",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Chrome内蔵のGemini Nano (Prompt API) を用いて、現在のブラウザ画面を認識・自動操作するComputer Use拡張機能",
   "permissions": [
     "sidePanel",
@@ -51,6 +51,6 @@
     "128": "icons/icon128.png"
   },
   "content_security_policy": {
-    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: data:; frame-src 'self' blob:; connect-src http://127.0.0.1:11434 http://localhost:11434; object-src 'none'; base-uri 'none'"
+    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: data:; frame-src 'self' blob:; connect-src http://127.0.0.1:11434 http://localhost:11434 http://127.0.0.1:11435 http://localhost:11435; object-src 'none'; base-uri 'none'"
   }
 }

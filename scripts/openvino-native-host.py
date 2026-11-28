@@ -34,7 +34,10 @@ WIN_NO_WINDOW = 0x08000000
 
 
 def sanitize_device(raw_device) -> str:
-    return "GPU" if str(raw_device or "").strip().upper() == "GPU" else "NPU"
+    upper = str(raw_device or "").strip().upper()
+    if upper in ("CPU", "GPU", "NPU"):
+        return upper
+    return "NPU"
 
 
 def sanitize_model(raw_model) -> str:

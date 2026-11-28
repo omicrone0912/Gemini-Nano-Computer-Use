@@ -1673,6 +1673,12 @@ export class QwenLocalClient {
     }
 
     const resolvedInference = this._resolveExecutionPlan();
+    this._useOpenVinoForCpu = Boolean(
+      resolvedInference.effectiveEngine === INFERENCE_ENGINES.CPU && status.backend === 'openvino'
+    );
+    if (resolvedInference.effectiveEngine === INFERENCE_ENGINES.CPU && status.backend !== 'openvino') {
+      await this.ensureOllamaCpuUnloaded(signal);
+    }
     this.apiVariant = status.backend === 'openvino' ? 'OpenVinoQwen25VL' : 'OllamaQwen25VL';
 
     return {
@@ -1680,7 +1686,8 @@ export class QwenLocalClient {
       apiVariant: this.apiVariant,
       model: this.model,
       backend: status.backend || 'ollama',
-      activeDevice: status.activeDevice || null,
+      activeDevice:
+        status.activeDevice || (resolvedInference.effectiveEngine === INFERENCE_ENGINES.CPU ? 'CPU' : null),
       inferenceEngine: resolvedInference.effectiveEngine
     };
   }
@@ -1724,6 +1731,10 @@ export class QwenLocalClient {
         useOpenVino = true;
         activeDevice = 'GPU';
       }
+    }
+    if (!useOpenVino && resolvedInference.effectiveEngine === INFERENCE_ENGINES.CPU && this._useOpenVinoForCpu) {
+      useOpenVino = true;
+      activeDevice = 'CPU';
     }
 
     const buildBody = ({ includeMain, includeRefs, format }) => {

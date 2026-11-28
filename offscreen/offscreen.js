@@ -34,7 +34,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
               systemMemoryInfo: message.systemHardware?.memoryInfo || null
             }));
           if (message.provider === 'qwen_local') {
-            await nanoClient.destroy().catch(() => {});
+            if (activeClient && typeof activeClient.destroy === 'function') {
+              await activeClient.destroy().catch(() => {});
+            }
             const qwenClient = new QwenLocalClient({
               endpoint: message.qwenEndpoint,
               model: message.qwenModel,

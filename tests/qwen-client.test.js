@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { INFERENCE_ENGINES, QWEN_USAGE_MODES } from '../shared/constants.js';
+import { AgentController } from '../shared/agent-controller.js';
+import { INFERENCE_ENGINES, MSG_TYPES, QWEN_USAGE_MODES } from '../shared/constants.js';
 import { readZipEntries } from '../shared/office-parser.js';
 import { base64ToUint8Array } from '../shared/pdf-parser.js';
 import {
@@ -19,6 +20,7 @@ import {
   buildOpenVinoLauncherZipPayload,
   buildQwenInstallerBatPayload,
   buildQwenInstallerZipPayload,
+  createStickyOffscreenClientAdapter,
   generateOpenVinoPowerShellOneLiner,
   generateQwenPowerShellOneLiner,
   generateQwenWindowsInstallerBat,
@@ -639,4 +641,185 @@ test('resolveDeterminingDownloadSuggestion preserves .bat/.zip filenames and has
   assert.equal(hasExpectedFileExtension('C:\\Users\\user\\Downloads\\setup-openvino-1click (1).bat', 'setup-openvino-1click.bat'), true);
   assert.equal(hasExpectedFileExtension('C:\\Users\\user\\Downloads\\setup-openvino-1click', 'setup-openvino-1click.bat'), false);
   assert.equal(hasExpectedFileExtension('C:\\Users\\user\\Downloads\\download', 'install-qwen25vl.bat'), false);
+});
+
+test('resolveAiProvider enforces local CPU/NPU/iGPU routing even when Chrome Gemini Nano is available', () => {
+  for (const engine of [INFERENCE_ENGINES.CPU, INFERENCE_ENGINES.NPU, INFERENCE_ENGINES.GPU_INTEGRATED]) {
+    const forced = resolveAiProvider({
+      useQwenFallback: true,
+      qwenUsageMode: QWEN_USAGE_MODES.FALLBACK,
+      nanoStatus: 'available',
+      inferenceEngine: engine
+    });
+    assert.equal(forced.provider, 'qwen_local');
+    assert.equal(forced.useQwenNow, true);
+    assert.equal(forced.forcedByInferenceEngine, true);
+
+    const blocked = resolveAiProvider({
+      useQwenFallback: false,
+      qwenUsageMode: QWEN_USAGE_MODES.FALLBACK,
+      nanoStatus: 'available',
+      inferenceEngine: engine
+    });
+    assert.equal(blocked.provider, 'nano');
+    assert.equal(blocked.blockedByNanoGpuOnly, true);
+  }
+});
+
+test('createStickyOffscreenClientAdapter prevents AgentController.run double-initialize from resetting CPU/NPU to Nano GPU', async () => {
+  const initMessages = [];
+  const emitted = [];
+  const adapter = createStickyOffscreenClientAdapter({
+    ensureOffscreen: async () => {},
+    sendMessage: async (msg) => {
+      if (msg.type === MSG_TYPES.OFFSCREEN_NANO_INIT) {
+        initMessages.push(msg);
+        return {
+          ok: true,
+          multimodal: true,
+          apiVariant: 'OpenVinoQwen25VL',
+          backend: 'openvino',
+          activeDevice: 'NPU',
+          inferenceEngine: msg.inferenceEngine,
+          model: msg.qwenModel
+        };
+      }
+      if (msg.type === MSG_TYPES.OFFSCREEN_NANO_DECIDE) {
+        return {
+          ok: true,
+          action: { thought: '完了', action: 'done', message: 'NPUで完了しました' },
+          usage: { backend: 'openvino', activeDevice: 'NPU' }
+        };
+      }
+      return { ok: true };
+    },
+    defaultInit: {
+      useVision: true,
+      provider: 'qwen_local',
+      useQwenFallback: true,
+      qwenModel: 'qwen2.5vl:3b',
+      qwenEndpoint: QWEN_DEFAULT_ENDPOINT,
+      inferenceEngine: INFERENCE_ENGINES.NPU,
+      deviceDetection: {
+        devices: {
+          cpu: { available: true, cores: 20 },
+          gpu_integrated: { available: true },
+          gpu_pcie: { available: true },
+          npu: { available: true }
+        }
+      }
+    }
+  });
+
+  // First initialize from background runner
+  await adapter.initialize();
+
+  // Second initialize comes from AgentController.run without provider/qwen flags
+  const controller = new AgentController({
+    nanoClient: adapter,
+    async observe() {
+      return {
+        snapshot: { restricted: false, url: 'https://example.com', title: 'Test', elements: [] },
+        image: null
+      };
+    },
+    async executeAction() {
+      return { ok: true };
+    },
+    onEvent(ev) {
+      emitted.push(ev);
+    }
+  });
+
+  const outcome = await controller.run({
+    goal: 'NPUテスト',
+    settings: {
+      inferenceEngine: INFERENCE_ENGINES.NPU,
+      useVision: true,
+      actionDelayMs: 0
+    }
+  });
+
+  assert.equal(outcome.status, 'completed');
+  assert.equal(initMessages.length, 1);
+  assert.equal(initMessages[0].provider, 'qwen_local');
+  assert.equal(initMessages[0].inferenceEngine, INFERENCE_ENGINES.NPU);
+  const readyEv = emitted.find((e) => e.type === 'session_ready');
+  assert.equal(readyEv.backend, 'openvino');
+  assert.equal(readyEv.activeDevice, 'NPU');
+});
+
+test('QwenLocalClient.initialize in CPU mode evicts GPU-cached Ollama model and uses OpenVINO CPU if available', async () => {
+  // Case 1: Ollama has qwen2.5vl:3b lingering in VRAM -> evict via keep_alive: 0 before CPU run
+  const ollamaCalls = [];
+  const ollamaCpuClient = new QwenLocalClient({
+    model: 'qwen2.5vl:3b',
+    inferenceEngine: INFERENCE_ENGINES.CPU,
+    fetchImpl: async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      ollamaCalls.push({ url, method: init.method || 'GET', body });
+      if (url === `${OPENVINO_DEFAULT_ENDPOINT}/api/tags`) {
+        throw new Error('OpenVINO not running');
+      }
+      if (url === `${QWEN_DEFAULT_ENDPOINT}/api/tags`) {
+        return new Response(JSON.stringify({ models: [{ name: 'qwen2.5vl:3b' }] }), { status: 200 });
+      }
+      if (url === `${QWEN_DEFAULT_ENDPOINT}/api/ps`) {
+        return new Response(
+          JSON.stringify({ models: [{ name: 'qwen2.5vl:3b', size_vram: 2500000000 }] }),
+          { status: 200 }
+        );
+      }
+      if (url === `${QWEN_DEFAULT_ENDPOINT}/api/generate`) {
+        return new Response(JSON.stringify({ done: true }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }
+  });
+
+  const cpuInit = await ollamaCpuClient.initialize({ useVision: true });
+  assert.equal(cpuInit.backend, 'ollama');
+  assert.equal(cpuInit.activeDevice, 'CPU');
+  const unloadCall = ollamaCalls.find((c) => c.url === `${QWEN_DEFAULT_ENDPOINT}/api/generate`);
+  assert.ok(unloadCall);
+  assert.equal(unloadCall.body.model, 'qwen2.5vl:3b');
+  assert.equal(unloadCall.body.keep_alive, 0);
+
+  // Case 2: OpenVINO runtime is running with CPU & model -> CPU mode uses OpenVINO (zero CUDA GPU)
+  const ovCalls = [];
+  const ovCpuClient = new QwenLocalClient({
+    model: 'qwen2.5vl:3b',
+    inferenceEngine: INFERENCE_ENGINES.CPU,
+    fetchImpl: async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      ovCalls.push({ url, body });
+      if (url === `${OPENVINO_DEFAULT_ENDPOINT}/api/tags`) {
+        return new Response(
+          JSON.stringify({ ok: true, devices: ['CPU', 'NPU'], models: [{ name: 'qwen2.5vl:3b' }] }),
+          { status: 200 }
+        );
+      }
+      if (url === `${OPENVINO_DEFAULT_ENDPOINT}/api/chat`) {
+        return new Response(
+          JSON.stringify({
+            backend: 'openvino_genai',
+            device: 'CPU',
+            message: { content: JSON.stringify({ thought: 'CPU推論', action: 'done', message: '完了' }) }
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }
+  });
+
+  const ovInit = await ovCpuClient.initialize({ useVision: true });
+  assert.equal(ovInit.backend, 'openvino');
+  assert.equal(ovInit.activeDevice, 'CPU');
+  const cpuRes = await ovCpuClient.decideAction({ promptText: 'CPUテスト' });
+  const chatReq = ovCalls.find((c) => c.url === `${OPENVINO_DEFAULT_ENDPOINT}/api/chat`);
+  assert.ok(chatReq);
+  assert.equal(chatReq.body.options.device, 'CPU');
+  assert.equal(cpuRes.usage.backend, 'openvino');
+  assert.equal(cpuRes.usage.activeDevice, 'CPU');
 });

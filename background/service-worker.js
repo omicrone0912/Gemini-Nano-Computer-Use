@@ -12,7 +12,11 @@ import {
   sanitizePdfFilename
 } from '../shared/pdf-parser.js';
 import { SYSTEM_PROMPT } from '../shared/prompt-builder.js';
-import { resolveDeterminingDownloadSuggestion } from '../shared/qwen-client.js';
+import {
+  createStickyOffscreenClientAdapter,
+  resolveAiProvider,
+  resolveDeterminingDownloadSuggestion
+} from '../shared/qwen-client.js';
 import {
   clearRunProgressState,
   isLegacyMaxStepsRunState,
@@ -701,78 +705,12 @@ function getBgPdfContext() {
   };
 }
 
-function createOffscreenNanoAdapter() {
-  let cachedInit = { multimodal: false, apiVariant: 'OffscreenLanguageModel' };
-  return {
-    async initialize({
-      useVision,
-      systemPrompt,
-      provider = 'auto',
-      useQwenFallback = false,
-      qwenModel,
-      qwenEndpoint,
-      inferenceEngine,
-      deviceDetection = null,
-      systemHardware = null
-    }) {
-      await ensureOffscreenDocument();
-      const res = await chrome.runtime.sendMessage({
-        target: 'offscreen',
-        type: MSG_TYPES.OFFSCREEN_NANO_INIT,
-        useVision,
-        systemPrompt: systemPrompt || SYSTEM_PROMPT,
-        provider,
-        useQwenFallback,
-        qwenModel,
-        qwenEndpoint,
-        inferenceEngine,
-        deviceDetection,
-        systemHardware
-      });
-      if (!res?.ok) {
-        throw new Error(res?.error || 'Offscreen AI の初期化に失敗しました。');
-      }
-      cachedInit = { multimodal: Boolean(res.multimodal), apiVariant: res.apiVariant };
-      return cachedInit;
-    },
-    async decideAction({ promptText, image, referenceImages = [], signal }) {
-      if (signal?.aborted) {
-        const err = new Error('Aborted');
-        err.name = 'AbortError';
-        throw err;
-      }
-      const onAbort = () => {
-        chrome.runtime.sendMessage({ target: 'offscreen', type: MSG_TYPES.OFFSCREEN_NANO_ABORT }).catch(() => {});
-      };
-      signal?.addEventListener?.('abort', onAbort, { once: true });
-      try {
-        const res = await chrome.runtime.sendMessage({
-          target: 'offscreen',
-          type: MSG_TYPES.OFFSCREEN_NANO_DECIDE,
-          promptText,
-          rawScreenshotDataUrl: image?.rawScreenshotDataUrl || null,
-          snapshot: image?.snapshot || null,
-          maxImageWidth: image?.maxImageWidth || 768,
-          referenceImages: Array.isArray(referenceImages) ? referenceImages : []
-        });
-        if (!res?.ok) {
-          if (res?.aborted) {
-            const err = new Error('Aborted');
-            err.name = 'AbortError';
-            throw err;
-          }
-          throw new Error(res?.error || 'Offscreen 推論に失敗しました。');
-        }
-        return {
-          action: res.action,
-          usage: res.usage,
-          previewDataUrl: res.previewDataUrl || null
-        };
-      } finally {
-        signal?.removeEventListener?.('abort', onAbort);
-      }
-    }
-  };
+function createOffscreenNanoAdapter(defaultInit = {}) {
+  return createStickyOffscreenClientAdapter({
+    ensureOffscreen: ensureOffscreenDocument,
+    sendMessage: (msg) => chrome.runtime.sendMessage(msg),
+    defaultInit
+  });
 }
 
 async function observeWorkspaceTab({ useVision, maxElements, maxImageWidth }) {
@@ -1012,14 +950,21 @@ async function startBackgroundRun({ tabId = null, startUrl = '', goal, settings 
   const initialTab = typeof tabId === 'number' ? await chrome.tabs.get(tabId).catch(() => null) : null;
   const effectiveStartUrl = startUrl || initialPlaybook?.startUrl || '';
 
-  const nanoAdapter = createOffscreenNanoAdapter();
-  const resolvedProvider =
-    merged.provider ||
-    (merged.useQwenFallback && merged.qwenUsageMode === QWEN_USAGE_MODES.ALWAYS
-      ? 'qwen_local'
-      : merged.useQwenFallback
-        ? 'auto'
-        : 'nano');
+  const providerPlan = resolveAiProvider({
+    useQwenFallback: Boolean(merged.useQwenFallback),
+    qwenUsageMode: merged.qwenUsageMode,
+    nanoStatus: 'available',
+    inferenceEngine: merged.inferenceEngine
+  });
+  if (providerPlan.blockedByNanoGpuOnly) {
+    return {
+      ok: false,
+      fallbackToForeground: false,
+      error:
+        'Chrome 内蔵 Gemini Nano は GPU のみで動作します。CPU / NPU / 内蔵GPU で推論するには設定 (⚙) から「Qwen 2.5 VL (ローカル) を使用する」を ON にしてください。'
+    };
+  }
+  const resolvedProvider = merged.provider || providerPlan.provider;
   let systemHardware = null;
   if (!merged.deviceDetection) {
     const [cpuInfo, memoryInfo] = await Promise.all([
@@ -1031,22 +976,24 @@ async function startBackgroundRun({ tabId = null, startUrl = '', goal, settings 
     }
   }
 
+  const nanoAdapter = createOffscreenNanoAdapter({
+    useVision: merged.useVision,
+    systemPrompt: SYSTEM_PROMPT,
+    provider: resolvedProvider,
+    useQwenFallback: Boolean(merged.useQwenFallback),
+    qwenModel: merged.qwenModel,
+    qwenEndpoint: merged.qwenEndpoint,
+    inferenceEngine: merged.inferenceEngine,
+    deviceDetection: merged.deviceDetection || null,
+    systemHardware
+  });
+
   try {
-    await nanoAdapter.initialize({
-      useVision: merged.useVision,
-      systemPrompt: SYSTEM_PROMPT,
-      provider: resolvedProvider,
-      useQwenFallback: Boolean(merged.useQwenFallback),
-      qwenModel: merged.qwenModel,
-      qwenEndpoint: merged.qwenEndpoint,
-      inferenceEngine: merged.inferenceEngine,
-      deviceDetection: merged.deviceDetection || null,
-      systemHardware
-    });
+    await nanoAdapter.initialize();
   } catch (error) {
     return {
       ok: false,
-      fallbackToForeground: true,
+      fallbackToForeground: resolvedProvider !== 'qwen_local',
       error: error?.message || String(error)
     };
   }

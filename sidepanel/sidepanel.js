@@ -267,13 +267,23 @@ function updateExecutionModeWarning() {
 
 function updateInferenceEngineNote() {
   if (!els.inferenceEngineNote || !els.inferenceEngineWarning) return;
+  const requestedEngine = els.inferenceEngineSelect?.value || INFERENCE_ENGINES.AUTO;
   const resolved = resolveInferenceExecution({
-    requestedEngine: els.inferenceEngineSelect?.value || INFERENCE_ENGINES.AUTO,
+    requestedEngine,
     detection: detectedHardware
   });
-  els.inferenceEngineNote.textContent = `${resolved.note}（Chrome 内蔵 Gemini Nano は Chrome 側で自動選択されます）`;
-  els.inferenceEngineWarning.textContent = resolved.warning || '';
-  els.inferenceEngineWarning.classList.toggle('hidden', !resolved.warning);
+  els.inferenceEngineNote.textContent = `${resolved.note}（Chrome 内蔵 Gemini Nano は常に GPU 実行のため、CPU/NPU/内蔵GPU を選んだ場合は Qwen 2.5 VL を使用します）`;
+  const qwenEnabled = Boolean(els.useQwenFallbackCheckbox?.checked);
+  const needsLocalQwen =
+    requestedEngine === INFERENCE_ENGINES.CPU ||
+    requestedEngine === INFERENCE_ENGINES.NPU ||
+    requestedEngine === INFERENCE_ENGINES.GPU_INTEGRATED;
+  const warnText =
+    !qwenEnabled && needsLocalQwen
+      ? '※ CPU / NPU / 内蔵GPU での推論を有効にするには、下の「Qwen 2.5 VL (ローカル) を使用する」を ON にしてください（OFF のままでは Gemini Nano の GPU 推論しか使えないため実行を停止します）。'
+      : resolved.warning || '';
+  els.inferenceEngineWarning.textContent = warnText;
+  els.inferenceEngineWarning.classList.toggle('hidden', !warnText);
 }
 
 function renderDetectedDevices(detection) {
@@ -412,6 +422,7 @@ async function syncViewerInterceptConfig(extra = {}) {
 
 async function saveSettings() {
   updateExecutionModeWarning();
+  updateInferenceEngineNote();
   updateAdvancedSettingsBadge();
   const settings = collectSettings();
   try {
@@ -904,26 +915,42 @@ async function refreshAvailability() {
   availabilityState = nanoRes;
   const { status, multimodal, message } = availabilityState;
   const qwenEnabled = Boolean(els.useQwenFallbackCheckbox.checked);
+  const selectedEngine = els.inferenceEngineSelect?.value || INFERENCE_ENGINES.AUTO;
+  const providerPlan = resolveAiProvider({
+    useQwenFallback: qwenEnabled,
+    qwenUsageMode: els.qwenModeSelect.value,
+    nanoStatus: status,
+    inferenceEngine: selectedEngine
+  });
   const qwenAlways = qwenEnabled && els.qwenModeSelect.value === QWEN_USAGE_MODES.ALWAYS;
+  const qwenForced = Boolean(qwenAlways || providerPlan.forcedByInferenceEngine);
   const qwenReady = Boolean(qwenEnabled && qwenRes?.status === 'available');
   const needsOpenVinoLaunch = Boolean(
     qwenEnabled &&
       (qwenRes?.status === 'needs_npu_runtime' || qwenRes?.status === 'device_missing')
   );
 
-  if (qwenAlways && qwenReady) {
+  if (providerPlan.blockedByNanoGpuOnly) {
+    els.statusDot.className = 'status-dot error';
+    els.statusText.textContent = `${
+      INFERENCE_ENGINE_LABELS[selectedEngine] || selectedEngine
+    } が選択されています。Gemini Nano は GPU 専用のため、設定 (⚙) から Qwen 2.5 VL (ローカル) を ON にしてください。`;
+    els.openSettingsFromStatusBtn.classList.remove('hidden');
+    els.setupGuide.classList.add('hidden');
+  } else if (qwenForced && qwenReady) {
     els.statusDot.classList.add('ok');
     const devSuffix =
       qwenRes?.backend === 'openvino'
         ? ` / OpenVINO ${qwenRes.activeDevice || 'NPU'}`
         : ` / ${INFERENCE_ENGINE_LABELS[qwenRes?.effectiveEngine] || 'ローカル'}`;
-    els.statusText.textContent = `Qwen 2.5 VL (${qwenClient.model}${devSuffix}) を優先使用します`;
+    const priorityNote = qwenAlways ? 'を優先使用します' : 'を使用します（推論エンジン指定）';
+    els.statusText.textContent = `Qwen 2.5 VL (${qwenClient.model}${devSuffix}) ${priorityNote}`;
     els.setupGuide.classList.add('hidden');
-  } else if (qwenAlways) {
+  } else if (qwenForced) {
     els.statusDot.className = 'status-dot';
     els.statusText.textContent = needsOpenVinoLaunch
       ? qwenRes.message
-      : 'Qwen 2.5 VL（常に優先）が選択されています。右上の設定 (⚙) から導入・起動してください。';
+      : `Qwen 2.5 VL（${INFERENCE_ENGINE_LABELS[selectedEngine] || 'ローカル指定'}）が必要です。右上の設定 (⚙) から導入・起動してください。`;
     if (needsOpenVinoLaunch) {
       els.quickLaunchRuntimeBtn.textContent =
         qwenRes?.activeDevice === 'GPU' ? 'ワンクリックで内蔵GPU起動' : 'ワンクリックで NPU 起動';
@@ -1406,7 +1433,18 @@ function handleAgentEvent(event, { replaying = false } = {}) {
     }
     case 'session_ready': {
       setDownloadProgress(100, false);
-      els.stepCounter.textContent = event.multimodal ? '画像＋DOM モード' : 'DOM テキストモード';
+      const modeLabel = event.multimodal ? '画像＋DOM モード' : 'DOM テキストモード';
+      let engineBadge = '';
+      if (event.backend === 'openvino') {
+        engineBadge = `OpenVINO ${event.activeDevice || 'NPU'}`;
+      } else if (event.backend === 'ollama') {
+        const label =
+          event.activeDevice || INFERENCE_ENGINE_LABELS[event.inferenceEngine] || 'ローカル';
+        engineBadge = `Ollama ${label}`;
+      } else if (String(event.apiVariant || '').includes('LanguageModel')) {
+        engineBadge = 'Gemini Nano (GPU)';
+      }
+      els.stepCounter.textContent = engineBadge ? `${engineBadge} ・ ${modeLabel}` : modeLabel;
       break;
     }
     case 'step_started': {
@@ -1579,8 +1617,18 @@ async function startRun({ startUrl = '' } = {}) {
   const resolvedProvider = resolveAiProvider({
     useQwenFallback: baseSettings.useQwenFallback,
     qwenUsageMode: baseSettings.qwenUsageMode,
-    nanoStatus: availabilityState?.status
+    nanoStatus: availabilityState?.status,
+    inferenceEngine: baseSettings.inferenceEngine
   });
+  if (resolvedProvider.blockedByNanoGpuOnly) {
+    els.resultBanner.className = 'result-banner error';
+    els.resultBanner.textContent = `推論エンジンに「${
+      INFERENCE_ENGINE_LABELS[baseSettings.inferenceEngine] || baseSettings.inferenceEngine
+    }」が選択されていますが、Chrome 内蔵 Gemini Nano は GPU 専用です。設定 (⚙) から「Qwen 2.5 VL (ローカル) を使用する」を ON にしてください。`;
+    els.resultBanner.classList.remove('hidden');
+    openSettingsModal();
+    return;
+  }
   const useQwenNow = resolvedProvider.useQwenNow;
   const settings = {
     ...baseSettings,

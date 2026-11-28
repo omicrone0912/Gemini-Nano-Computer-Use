@@ -148,6 +148,8 @@ export class AgentController {
       const initResult = await this.nanoClient.initialize({
         useVision: merged.useVision,
         systemPrompt: SYSTEM_PROMPT,
+        inferenceEngine: merged.inferenceEngine,
+        deviceDetection: merged.deviceDetection,
         signal,
         onDownloadProgress: (percent) => {
           this.emit('model_download_progress', { percent });
@@ -156,7 +158,11 @@ export class AgentController {
 
       this.emit('session_ready', {
         multimodal: initResult.multimodal,
-        apiVariant: initResult.apiVariant
+        apiVariant: initResult.apiVariant,
+        backend: initResult.backend || null,
+        activeDevice: initResult.activeDevice || null,
+        inferenceEngine: initResult.inferenceEngine || merged.inferenceEngine || null,
+        model: initResult.model || null
       });
 
       for (let step = 1; ; step += 1) {

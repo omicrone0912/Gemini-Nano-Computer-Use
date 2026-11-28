@@ -1463,6 +1463,16 @@ export class QwenLocalClient {
       }
     }
 
+    if (resolved.effectiveEngine === INFERENCE_ENGINES.CPU) {
+      const ovRes = await this.checkOpenVinoAvailability({ targetDevice: 'CPU', signal });
+      if (ovRes.reachable && ovRes.hasTargetDevice && ovRes.modelInstalled) {
+        return {
+          ...ovRes,
+          effectiveEngine: resolved.effectiveEngine
+        };
+      }
+    }
+
     if (!this.fetch) {
       return {
         supported: false,

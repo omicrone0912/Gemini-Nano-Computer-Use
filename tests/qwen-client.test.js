@@ -7,6 +7,9 @@ import {
   OPENVINO_DEFAULT_ENDPOINT,
   OPENVINO_LAUNCHER_BAT_FILENAME,
   OPENVINO_LAUNCHER_ZIP_FILENAME,
+  OPENVINO_NATIVE_HOST_NAME,
+  OPENVINO_SETUP_BAT_FILENAME,
+  OPENVINO_SETUP_ZIP_FILENAME,
   QWEN_DEFAULT_ENDPOINT,
   QWEN_DEFAULT_MODEL,
   QWEN_INSTALLER_BAT_FILENAME,
@@ -16,10 +19,12 @@ import {
   buildOpenVinoLauncherZipPayload,
   buildQwenInstallerBatPayload,
   buildQwenInstallerZipPayload,
+  generateOpenVinoPowerShellOneLiner,
   generateQwenPowerShellOneLiner,
   generateQwenWindowsInstallerBat,
   isPendingDownloadDanger,
   resolveAiProvider,
+  sendOpenVinoNativeHostCommand,
   startMonitoredChromeDownload,
   validateLocalOllamaEndpoint
 } from '../shared/qwen-client.js';
@@ -481,4 +486,100 @@ test('buildOpenVinoLauncherBatPayload and buildOpenVinoLauncherZipPayload emit v
   const entries = await readZipEntries(zipPayload.bytes);
   assert.ok(entries.has(OPENVINO_LAUNCHER_BAT_FILENAME));
   assert.ok(entries.has('README.txt'));
+});
+
+test('sendOpenVinoNativeHostCommand handles start, already_running, stop, not_registered, and unavailable API', async () => {
+  const unavail = await sendOpenVinoNativeHostCommand({ runtimeApi: null, action: 'start' });
+  assert.equal(unavail.ok, false);
+  assert.equal(unavail.reason, 'api_unavailable');
+
+  const sentPayloads = [];
+  const runtimeStart = {
+    sendNativeMessage: async (hostName, payload) => {
+      sentPayloads.push({ hostName, payload });
+      if (payload.action === 'start') {
+        return { ok: true, status: 'starting', pid: 4321, port: 11435, device: payload.device };
+      }
+      if (payload.action === 'stop') {
+        return { ok: true, status: 'stopped', port: 11435 };
+      }
+      return { ok: true, status: 'already_running', port: 11435 };
+    }
+  };
+
+  const startRes = await sendOpenVinoNativeHostCommand({
+    runtimeApi: runtimeStart,
+    action: 'start',
+    model: 'qwen2.5vl:3b',
+    device: 'GPU'
+  });
+  assert.equal(startRes.ok, true);
+  assert.equal(startRes.status, 'starting');
+  assert.equal(startRes.pid, 4321);
+  assert.equal(sentPayloads[0].hostName, OPENVINO_NATIVE_HOST_NAME);
+  assert.equal(sentPayloads[0].payload.device, 'GPU');
+
+  const stopRes = await sendOpenVinoNativeHostCommand({
+    runtimeApi: runtimeStart,
+    action: 'stop'
+  });
+  assert.equal(stopRes.ok, true);
+  assert.equal(stopRes.status, 'stopped');
+
+  const runtimeNotFound = {
+    sendNativeMessage: async () => {
+      throw new Error('Specified native messaging host not found.');
+    }
+  };
+  const notRegRes = await sendOpenVinoNativeHostCommand({
+    runtimeApi: runtimeNotFound,
+    action: 'start'
+  });
+  assert.equal(notRegRes.ok, false);
+  assert.equal(notRegRes.registered, false);
+  assert.equal(notRegRes.reason, 'not_registered');
+
+  const runtimeForbidden = {
+    sendNativeMessage: async () => {
+      throw new Error('Access to the specified native messaging host is forbidden.');
+    }
+  };
+  const forbiddenRes = await sendOpenVinoNativeHostCommand({
+    runtimeApi: runtimeForbidden,
+    action: 'start'
+  });
+  assert.equal(forbiddenRes.ok, false);
+  assert.equal(forbiddenRes.registered, false);
+  assert.equal(forbiddenRes.reason, 'not_registered');
+});
+
+test('1-click OpenVINO setup builders embed Native Messaging host registration and extension ID', async () => {
+  const extId = 'abcdefghijklmnopabcdefghijklmnop';
+  const setupBat = buildOpenVinoLauncherBatPayload('qwen2.5vl:3b', 'NPU', {
+    extensionId: extId,
+    oneClickSetup: true
+  });
+  assert.equal(setupBat.filename, OPENVINO_SETUP_BAT_FILENAME);
+  assert.match(
+    setupBat.batSource,
+    /reg add "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com\.nanocu\.openvino_host"/
+  );
+  assert.match(setupBat.batSource, new RegExp(`chrome-extension://${extId}/`));
+  assert.match(setupBat.batSource, /openvino-native-host\.py/);
+  assert.match(setupBat.batSource, /openvino-native-host\.bat/);
+  assert.match(setupBat.batSource, /--start-detached --port 11435 --device NPU/);
+
+  const setupZip = buildOpenVinoLauncherZipPayload('qwen2.5vl:3b', 'GPU', {
+    extensionId: extId,
+    oneClickSetup: true
+  });
+  assert.equal(setupZip.filename, OPENVINO_SETUP_ZIP_FILENAME);
+  const entries = await readZipEntries(setupZip.bytes);
+  assert.ok(entries.has(OPENVINO_SETUP_BAT_FILENAME));
+  assert.ok(entries.has('README.txt'));
+
+  const psCmd = generateOpenVinoPowerShellOneLiner('qwen2.5vl:3b', 'NPU', { extensionId: extId });
+  assert.match(psCmd, /HKCU:\\Software\\Google\\Chrome\\NativeMessagingHosts\\com\.nanocu\.openvino_host/);
+  assert.match(psCmd, new RegExp(`chrome-extension://${extId}/`));
+  assert.match(psCmd, /--start-detached/);
 });

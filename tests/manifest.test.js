@@ -19,6 +19,7 @@ test('manifest.json enforces strict local-only CSP and required PDF permissions'
   assert.ok(manifest.permissions.includes('offscreen'));
   assert.ok(manifest.permissions.includes('system.cpu'));
   assert.ok(manifest.permissions.includes('system.memory'));
+  assert.ok(manifest.permissions.includes('nativeMessaging'));
 });
 
 test('sidepanel.html and offscreen.html contain no inline styles or inline scripts under CSP', () => {
@@ -53,6 +54,8 @@ test('sidepanel.html and offscreen.html contain no inline styles or inline scrip
 test('sidepanel.html consolidates settings into #settingsModal triggered by #openSettingsBtn', () => {
   const html = readFileSync('sidepanel/sidepanel.html', 'utf8');
   assert.match(html, /id="openSettingsBtn"/);
+  assert.match(html, /id="quickLaunchRuntimeBtn"/);
+  assert.match(html, /id="stopOpenVinoBtn"/);
   const modalIdx = html.indexOf('id="settingsModal"');
   assert.ok(modalIdx > -1);
   const modalSlice = html.slice(modalIdx);

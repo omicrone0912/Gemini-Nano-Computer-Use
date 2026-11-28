@@ -15,6 +15,9 @@ export const QWEN_INSTALLER_BAT_FILENAME = 'install-qwen25vl.bat';
 export const QWEN_INSTALLER_ZIP_FILENAME = 'install-qwen25vl.zip';
 export const OPENVINO_LAUNCHER_BAT_FILENAME = 'start-openvino-npu.bat';
 export const OPENVINO_LAUNCHER_ZIP_FILENAME = 'start-openvino-npu.zip';
+export const OPENVINO_NATIVE_HOST_NAME = 'com.nanocu.openvino_host';
+export const OPENVINO_SETUP_BAT_FILENAME = 'setup-openvino-1click.bat';
+export const OPENVINO_SETUP_ZIP_FILENAME = 'setup-openvino-1click.zip';
 
 export const QWEN_MODEL_OPTIONS = Object.freeze([
   { value: 'qwen2.5vl:3b', label: 'Qwen 2.5 VL 3B（軽量・推奨 約3.2GB）' },
@@ -308,6 +311,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or "0")
         body = json.loads((self.rfile.read(n) if n > 0 else b"{}").decode("utf-8"))
+        if self.path == "/api/shutdown":
+            ip = (self.client_address[0] if self.client_address else "")
+            orig = self.headers.get("Origin") or ""
+            orig_ok = (not orig) or orig.startswith(("chrome-extension://", "http://127.0.0.1", "http://localhost"))
+            if ip not in ("127.0.0.1", "::1") or not orig_ok:
+                self._json(403, {"error": "Loopback only"})
+                return
+            self._json(200, {"ok": True, "status": "stopping"})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
         if self.path == "/api/pull":
             tag = str(body.get("name") or "qwen2.5vl:3b")
             self.send_response(200); self._cors()
@@ -362,15 +375,330 @@ if __name__ == "__main__":
     main()
 `;
 
-export function generateOpenVinoNpuLauncherBat(model = QWEN_DEFAULT_MODEL, device = 'NPU') {
+const OPENVINO_NATIVE_HOST_PY_SOURCE = `import argparse, json, os, re, shutil, struct, subprocess, sys, urllib.request
+from pathlib import Path
+
+HOST_PORT = 11435
+MODEL_REPO_MAP = {
+    "qwen2.5vl:3b": "llmware/Qwen2.5-VL-3B-Instruct-ov-int4-npu",
+    "qwen2.5vl:7b": "OpenVINO/Qwen2.5-VL-7B-Instruct-int4-ov",
+}
+ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "NanoCU-OpenVINO"
+VENV_DIR = ROOT / "venv"
+MODELS_DIR = ROOT / "models"
+SERVER_PY = ROOT / "openvino-vlm-server.py"
+PID_FILE = ROOT / "server.pid"
+LOG_FILE = ROOT / "server.log"
+WIN_DETACHED = 0x00000008 | 0x08000000 | 0x00000200
+WIN_NO_WINDOW = 0x08000000
+
+def sanitize_device(d):
+    return "GPU" if str(d or "").strip().upper() == "GPU" else "NPU"
+
+def sanitize_model(m):
+    return "qwen2.5vl:7b" if str(m or "").strip() == "qwen2.5vl:7b" else "qwen2.5vl:3b"
+
+def model_dir(tag):
+    return MODELS_DIR / re.sub(r"[^a-zA-Z0-9._-]+", "_", tag or "qwen2.5vl:3b")
+
+def venv_py():
+    return VENV_DIR / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+
+def find_server():
+    if SERVER_PY.exists():
+        return SERVER_PY
+    sib = Path(__file__).resolve().parent / "openvino-vlm-server.py"
+    return sib if sib.exists() else SERVER_PY
+
+def probe_health(timeout=1.2):
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{HOST_PORT}/api/health", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if r.status == 200:
+                return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        pass
+    return None
+
+def read_pid():
+    if not PID_FILE.exists():
+        return None
+    try:
+        d = json.loads(PID_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+def write_pid(info):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    PID_FILE.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+
+def pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True, text=True, stdin=subprocess.DEVNULL, creationflags=WIN_NO_WINDOW, timeout=3)
+            out = (r.stdout or "").strip()
+            return bool(out) and "INFO:" not in out and str(pid) in out
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+def log_tail(n=10):
+    if not LOG_FILE.exists():
+        return ""
+    try:
+        lines = [ln.strip() for ln in LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        return "\\n".join(lines[-n:])
+    except Exception:
+        return ""
+
+def ready_direct(tag):
+    vp = venv_py()
+    sv = find_server()
+    md = model_dir(tag)
+    has_m = md.exists() and (any(md.glob("*.xml")) or (md / "openvino_model.xml").exists())
+    if not (vp.exists() and sv.exists() and has_m):
+        return False
+    if sys.platform == "win32":
+        return (VENV_DIR / "Lib/site-packages/openvino_genai").exists()
+    return True
+
+def spawn_detached(cmd, device, tag):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    lf = open(LOG_FILE, "a", encoding="utf-8")
+    try:
+        kw = {"stdin": subprocess.DEVNULL, "stdout": lf, "stderr": subprocess.STDOUT, "close_fds": True, "cwd": str(ROOT)}
+        if sys.platform == "win32":
+            kw["creationflags"] = WIN_DETACHED
+        else:
+            kw["start_new_session"] = True
+        p = subprocess.Popen(cmd, **kw)
+    finally:
+        lf.close()
+    write_pid({"pid": p.pid, "device": device, "model": tag, "port": HOST_PORT})
+    return p.pid
+
+def start_detached(device, tag):
+    h = probe_health(1.2)
+    if h and h.get("ok"):
+        return {"ok": True, "status": "already_running", "port": HOST_PORT, "device": device, "model": tag, "health": h}
+    pi = read_pid()
+    if pi and pid_alive(pi.get("pid")):
+        return {"ok": True, "status": "starting", "pid": pi.get("pid"), "port": HOST_PORT, "device": device, "model": tag, "logPath": str(LOG_FILE)}
+    if ready_direct(tag):
+        cmd = [str(venv_py()), str(find_server()), "--port", str(HOST_PORT), "--device", device]
+    else:
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--bootstrap", "--port", str(HOST_PORT), "--device", device, "--model", tag]
+    pid = spawn_detached(cmd, device, tag)
+    return {"ok": True, "status": "starting", "pid": pid, "port": HOST_PORT, "device": device, "model": tag, "logPath": str(LOG_FILE)}
+
+def stop_runtime():
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{HOST_PORT}/api/shutdown", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+        urllib.request.urlopen(req, timeout=1.5).close()
+    except Exception:
+        pass
+    pi = read_pid()
+    pid = pi.get("pid") if pi else None
+    if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+        try:
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=WIN_NO_WINDOW, timeout=5)
+            else:
+                os.kill(pid, 15)
+        except Exception:
+            pass
+    try:
+        if PID_FILE.exists():
+            PID_FILE.unlink()
+    except Exception:
+        pass
+    return {"ok": True, "status": "stopped", "port": HOST_PORT}
+
+def status_runtime():
+    h = probe_health(1.2)
+    running = bool(h and h.get("ok"))
+    pi = read_pid()
+    pid = pi.get("pid") if pi else None
+    alive = pid_alive(pid) if pid else False
+    return {"ok": True, "action": "status", "running": running, "starting": bool(not running and alive), "pid": pid, "port": HOST_PORT, "health": h, "logTail": log_tail(10), "logPath": str(LOG_FILE)}
+
+def handle_msg(msg):
+    act = str((msg or {}).get("action") or "start").strip().lower()
+    dev = sanitize_device((msg or {}).get("device"))
+    tag = sanitize_model((msg or {}).get("model"))
+    if act in ("ping", "status"):
+        return status_runtime()
+    if act == "start":
+        return start_detached(dev, tag)
+    if act == "stop":
+        return stop_runtime()
+    return {"ok": False, "error": f"Unknown action: {act}"}
+
+def run_stdio():
+    if sys.platform == "win32":
+        import msvcrt
+        msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+        msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+    try:
+        raw_len = sys.stdin.buffer.read(4)
+        if not raw_len or len(raw_len) < 4:
+            return
+        n = struct.unpack("<I", raw_len)[0]
+        if n <= 0 or n > 1048576:
+            raise ValueError(f"Invalid message length: {n}")
+        msg = json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+        rep = handle_msg(msg)
+    except Exception as exc:
+        rep = {"ok": False, "error": str(exc)}
+    b = json.dumps(rep, ensure_ascii=False).encode("utf-8")
+    sys.stdout.buffer.write(struct.pack("<I", len(b)))
+    sys.stdout.buffer.write(b)
+    sys.stdout.buffer.flush()
+
+def run_bootstrap(device, tag):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    uv = shutil.which("uv")
+    vp = venv_py()
+    if not vp.exists():
+        if uv:
+            subprocess.run([uv, "venv", str(VENV_DIR), "--python", "3.12"], check=True)
+        else:
+            subprocess.run([sys.executable, "-m", "venv", str(VENV_DIR)], check=True)
+    if subprocess.run([str(vp), "-c", "import openvino_genai, PIL, huggingface_hub"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        pkgs = ["openvino", "openvino-genai", "pillow", "huggingface_hub"]
+        if uv:
+            subprocess.run([uv, "pip", "install", "--python", str(vp), "--upgrade", *pkgs], check=True)
+        else:
+            subprocess.run([str(vp), "-m", "pip", "install", "--upgrade", "pip", *pkgs], check=True)
+    md = model_dir(tag)
+    if not (md.exists() and (any(md.glob("*.xml")) or (md / "openvino_model.xml").exists())):
+        repo = MODEL_REPO_MAP[tag]
+        md.mkdir(parents=True, exist_ok=True)
+        subprocess.run([str(vp), "-c", f"from huggingface_hub import snapshot_download; snapshot_download(repo_id={repo!r}, local_dir={str(md)!r})"], check=True)
+    sv = find_server()
+    p = subprocess.Popen([str(vp), str(sv), "--port", str(HOST_PORT), "--device", device], cwd=str(ROOT))
+    write_pid({"pid": p.pid, "device": device, "model": tag, "port": HOST_PORT})
+    return p.wait()
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bootstrap", action="store_true")
+    ap.add_argument("--start-detached", action="store_true")
+    ap.add_argument("--port", type=int, default=HOST_PORT)
+    ap.add_argument("--device", default="NPU")
+    ap.add_argument("--model", default="qwen2.5vl:3b")
+    a, _ = ap.parse_known_args()
+    dev = sanitize_device(a.device)
+    tag = sanitize_model(a.model)
+    if a.bootstrap:
+        try:
+            sys.exit(run_bootstrap(dev, tag))
+        except Exception as exc:
+            print(f"[Bootstrap ERROR] {exc}", flush=True)
+            sys.exit(1)
+    if a.start_detached:
+        r = start_detached(dev, tag)
+        print(json.dumps(r, ensure_ascii=False), flush=True)
+        sys.exit(0 if r.get("ok") else 1)
+    run_stdio()
+
+if __name__ == "__main__":
+    main()
+`;
+
+const OPENVINO_NATIVE_HOST_BAT_SOURCE = [
+  '@echo off',
+  'if exist "%~dp0venv\\Scripts\\python.exe" (',
+  '  "%~dp0venv\\Scripts\\python.exe" -u "%~dp0openvino-native-host.py" %*',
+  ') else (',
+  '  python -u "%~dp0openvino-native-host.py" %*',
+  ')'
+].join('\r\n') + '\r\n';
+
+function sanitizeExtensionId(extensionId = '') {
+  const clean = String(extensionId || '').trim().toLowerCase();
+  return /^[a-z0-9]{16,64}$/.test(clean) ? clean : '';
+}
+
+export async function sendOpenVinoNativeHostCommand({
+  runtimeApi,
+  action = 'start',
+  model = QWEN_DEFAULT_MODEL,
+  device = 'NPU',
+  port = 11435
+} = {}) {
+  if (typeof runtimeApi?.sendNativeMessage !== 'function') {
+    return {
+      ok: false,
+      registered: false,
+      reason: 'api_unavailable',
+      error: 'chrome.runtime.sendNativeMessage が利用できません。'
+    };
+  }
   const safeModel = QWEN_MODEL_OPTIONS.some((m) => m.value === model) ? model : QWEN_DEFAULT_MODEL;
   const safeDevice = String(device || 'NPU').toUpperCase() === 'GPU' ? 'GPU' : 'NPU';
+  const safeAction = ['start', 'stop', 'status', 'ping'].includes(String(action).toLowerCase())
+    ? String(action).toLowerCase()
+    : 'start';
+  const safePort = Number(port) === 11435 ? 11435 : 11435;
+
+  try {
+    const response = await runtimeApi.sendNativeMessage(OPENVINO_NATIVE_HOST_NAME, {
+      action: safeAction,
+      model: safeModel,
+      device: safeDevice,
+      port: safePort
+    });
+    if (response && response.ok) {
+      return {
+        ok: true,
+        registered: true,
+        ...response
+      };
+    }
+    return {
+      ok: false,
+      registered: true,
+      reason: 'host_error',
+      error: response?.error || 'Native host returned an error.',
+      response: response || null
+    };
+  } catch (err) {
+    const errMsg = err?.message || String(err || 'Native messaging error');
+    const notRegistered = /not found|forbidden|specified native messaging host/i.test(errMsg);
+    return {
+      ok: false,
+      registered: !notRegistered,
+      reason: notRegistered ? 'not_registered' : 'host_error',
+      error: errMsg
+    };
+  }
+}
+
+export function generateOpenVinoNpuLauncherBat(
+  model = QWEN_DEFAULT_MODEL,
+  device = 'NPU',
+  { extensionId = '' } = {}
+) {
+  const safeModel = QWEN_MODEL_OPTIONS.some((m) => m.value === model) ? model : QWEN_DEFAULT_MODEL;
+  const safeDevice = String(device || 'NPU').toUpperCase() === 'GPU' ? 'GPU' : 'NPU';
+  const safeExtId = sanitizeExtensionId(extensionId);
   const hfRepo =
     safeModel === 'qwen2.5vl:7b'
       ? 'OpenVINO/Qwen2.5-VL-7B-Instruct-int4-ov'
       : 'llmware/Qwen2.5-VL-3B-Instruct-ov-int4-npu';
   const modelDirName = safeModel === 'qwen2.5vl:7b' ? 'qwen2.5vl_7b' : 'qwen2.5vl_3b';
   const serverB64 = uint8ArrayToBase64(new TextEncoder().encode(OPENVINO_SERVER_PY_SOURCE));
+  const hostPyB64 = uint8ArrayToBase64(new TextEncoder().encode(OPENVINO_NATIVE_HOST_PY_SOURCE));
+  const hostBatB64 = uint8ArrayToBase64(new TextEncoder().encode(OPENVINO_NATIVE_HOST_BAT_SOURCE));
 
   const lines = [
     '@echo off',
@@ -386,10 +714,13 @@ export function generateOpenVinoNpuLauncherBat(model = QWEN_DEFAULT_MODEL, devic
     'set "OV_ROOT=%LocalAppData%\\NanoCU-OpenVINO"',
     'set "VENV_DIR=%OV_ROOT%\\venv"',
     'set "SERVER_PY=%OV_ROOT%\\openvino-vlm-server.py"',
+    'set "HOST_PY=%OV_ROOT%\\openvino-native-host.py"',
+    'set "HOST_BAT=%OV_ROOT%\\openvino-native-host.bat"',
+    'set "HOST_MANIFEST=%OV_ROOT%\\com.nanocu.openvino_host.json"',
     `set "MODEL_DIR=%OV_ROOT%\\models\\${modelDirName}"`,
     'if not exist "%OV_ROOT%" mkdir "%OV_ROOT%"',
-    'echo [1/4] Writing local OpenVINO server script...',
-    `powershell -NoProfile -ExecutionPolicy Bypass -Command "[IO.File]::WriteAllBytes('%SERVER_PY%', [Convert]::FromBase64String('${serverB64}'))"`,
+    'echo [1/4] Writing local OpenVINO server & Native Messaging host scripts...',
+    `powershell -NoProfile -ExecutionPolicy Bypass -Command "[IO.File]::WriteAllBytes('%SERVER_PY%', [Convert]::FromBase64String('${serverB64}')); [IO.File]::WriteAllBytes('%HOST_PY%', [Convert]::FromBase64String('${hostPyB64}')); [IO.File]::WriteAllBytes('%HOST_BAT%', [Convert]::FromBase64String('${hostBatB64}'))"`,
     'if errorlevel 1 (',
     '  echo [ERROR] Failed to write server script.',
     '  pause',
@@ -427,66 +758,118 @@ export function generateOpenVinoNpuLauncherBat(model = QWEN_DEFAULT_MODEL, devic
     '    pause',
     '    exit /b 1',
     '  )',
-    ')',
-    `echo [4/4] Starting OpenVINO server on http://127.0.0.1:11435 (device=${safeDevice})...`,
-    `"%VENV_DIR%\\Scripts\\python.exe" "%SERVER_PY%" --port 11435 --device ${safeDevice}`,
-    'pause'
+    ')'
   ];
+
+  if (safeExtId) {
+    lines.push(
+      'echo [4/4] Registering Chrome Native Messaging Host for 1-click UI launch...',
+      `powershell -NoProfile -ExecutionPolicy Bypass -Command "$obj = @{ name = '${OPENVINO_NATIVE_HOST_NAME}'; description = 'Gemini Nano Computer Use - Local OpenVINO NPU/iGPU Launcher'; path = '%HOST_BAT%'; type = 'stdio'; allowed_origins = @('chrome-extension://${safeExtId}/') } | ConvertTo-Json -Depth 4; [IO.File]::WriteAllText('%HOST_MANIFEST%', $obj, [Text.UTF8Encoding]::new($false))"`,
+      `reg add "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${OPENVINO_NATIVE_HOST_NAME}" /ve /t REG_SZ /d "%HOST_MANIFEST%" /f >nul`,
+      `echo Starting OpenVINO server in background on http://127.0.0.1:11435 (device=${safeDevice})...`,
+      `"%VENV_DIR%\\Scripts\\python.exe" "%HOST_PY%" --start-detached --port 11435 --device ${safeDevice} --model ${safeModel}`,
+      'echo.',
+      'echo ============================================================',
+      'echo  1-Click Setup & Launch Complete!',
+      'echo  このウィンドウを閉じてもバックグラウンドで稼働します。',
+      'echo  次回からは Chrome 拡張 UI のボタンだけで起動・停止できます。',
+      'echo ============================================================',
+      'pause'
+    );
+  } else {
+    lines.push(
+      `echo [4/4] Starting OpenVINO server on http://127.0.0.1:11435 (device=${safeDevice})...`,
+      `"%VENV_DIR%\\Scripts\\python.exe" "%SERVER_PY%" --port 11435 --device ${safeDevice}`,
+      'pause'
+    );
+  }
   return lines.join('\r\n') + '\r\n';
 }
 
-export function generateOpenVinoPowerShellOneLiner(model = QWEN_DEFAULT_MODEL, device = 'NPU') {
+export function generateOpenVinoPowerShellOneLiner(
+  model = QWEN_DEFAULT_MODEL,
+  device = 'NPU',
+  { extensionId = '' } = {}
+) {
   const safeModel = QWEN_MODEL_OPTIONS.some((m) => m.value === model) ? model : QWEN_DEFAULT_MODEL;
   const safeDevice = String(device || 'NPU').toUpperCase() === 'GPU' ? 'GPU' : 'NPU';
+  const safeExtId = sanitizeExtensionId(extensionId);
   const hfRepo =
     safeModel === 'qwen2.5vl:7b'
       ? 'OpenVINO/Qwen2.5-VL-7B-Instruct-int4-ov'
       : 'llmware/Qwen2.5-VL-3B-Instruct-ov-int4-npu';
   const modelDirName = safeModel === 'qwen2.5vl:7b' ? 'qwen2.5vl_7b' : 'qwen2.5vl_3b';
   const serverB64 = uint8ArrayToBase64(new TextEncoder().encode(OPENVINO_SERVER_PY_SOURCE));
+  const hostPyB64 = uint8ArrayToBase64(new TextEncoder().encode(OPENVINO_NATIVE_HOST_PY_SOURCE));
+  const hostBatB64 = uint8ArrayToBase64(new TextEncoder().encode(OPENVINO_NATIVE_HOST_BAT_SOURCE));
 
-  return [
+  const cmds = [
     '$r="$env:LocalAppData\\NanoCU-OpenVINO"; New-Item -ItemType Directory -Force $r | Out-Null;',
     `$sp="$r\\openvino-vlm-server.py"; [IO.File]::WriteAllBytes($sp,[Convert]::FromBase64String('${serverB64}'));`,
+    `$hp="$r\\openvino-native-host.py"; [IO.File]::WriteAllBytes($hp,[Convert]::FromBase64String('${hostPyB64}'));`,
+    `$hb="$r\\openvino-native-host.bat"; [IO.File]::WriteAllBytes($hb,[Convert]::FromBase64String('${hostBatB64}'));`,
     '$v="$r\\venv"; if(!(Test-Path "$v\\Scripts\\python.exe")){ if(Get-Command uv -ErrorAction SilentlyContinue){ uv venv $v --python 3.12 } else { python -m venv $v } };',
     '& "$v\\Scripts\\python.exe" -m pip install --upgrade openvino openvino-genai pillow huggingface_hub;',
-    `$md="$r\\models\\${modelDirName}"; if(!(Test-Path "$md\\openvino_language_model.xml")){ & "$v\\Scripts\\python.exe" -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='${hfRepo}', local_dir=r'$md')" };`,
-    `& "$v\\Scripts\\python.exe" $sp --port 11435 --device ${safeDevice}`
-  ].join(' ');
+    `$md="$r\\models\\${modelDirName}"; if(!(Test-Path "$md\\openvino_language_model.xml")){ & "$v\\Scripts\\python.exe" -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='${hfRepo}', local_dir=r'$md')" };`
+  ];
+
+  if (safeExtId) {
+    cmds.push(
+      `$hm="$r\\${OPENVINO_NATIVE_HOST_NAME}.json"; $obj=@{name='${OPENVINO_NATIVE_HOST_NAME}';description='Gemini Nano Computer Use - Local OpenVINO NPU/iGPU Launcher';path=$hb;type='stdio';allowed_origins=@('chrome-extension://${safeExtId}/')}|ConvertTo-Json -Depth 4; [IO.File]::WriteAllText($hm,$obj,[Text.UTF8Encoding]::new($false));`,
+      `$rk="HKCU:\\Software\\Google\\Chrome\\NativeMessagingHosts\\${OPENVINO_NATIVE_HOST_NAME}"; New-Item -Path $rk -Force | Out-Null; Set-ItemProperty -Path $rk -Name "(Default)" -Value $hm;`,
+      `& "$v\\Scripts\\python.exe" $hp --start-detached --port 11435 --device ${safeDevice} --model ${safeModel}`
+    );
+  } else {
+    cmds.push(`& "$v\\Scripts\\python.exe" $sp --port 11435 --device ${safeDevice}`);
+  }
+
+  return cmds.join(' ');
 }
 
-export function buildOpenVinoLauncherBatPayload(model = QWEN_DEFAULT_MODEL, device = 'NPU') {
-  const batSource = generateOpenVinoNpuLauncherBat(model, device);
+export function buildOpenVinoLauncherBatPayload(
+  model = QWEN_DEFAULT_MODEL,
+  device = 'NPU',
+  { extensionId = '', oneClickSetup = false } = {}
+) {
+  const batSource = generateOpenVinoNpuLauncherBat(model, device, { extensionId });
   const bytes = new TextEncoder().encode(batSource);
   const dataUrl = `data:application/octet-stream;base64,${uint8ArrayToBase64(bytes)}`;
   return {
-    filename: OPENVINO_LAUNCHER_BAT_FILENAME,
+    filename: oneClickSetup ? OPENVINO_SETUP_BAT_FILENAME : OPENVINO_LAUNCHER_BAT_FILENAME,
     batSource,
     bytes,
     dataUrl
   };
 }
 
-export function buildOpenVinoLauncherZipPayload(model = QWEN_DEFAULT_MODEL, device = 'NPU') {
+export function buildOpenVinoLauncherZipPayload(
+  model = QWEN_DEFAULT_MODEL,
+  device = 'NPU',
+  { extensionId = '', oneClickSetup = false } = {}
+) {
   const safeModel = QWEN_MODEL_OPTIONS.some((m) => m.value === model) ? model : QWEN_DEFAULT_MODEL;
   const safeDevice = String(device || 'NPU').toUpperCase() === 'GPU' ? 'GPU' : 'NPU';
-  const batSource = generateOpenVinoNpuLauncherBat(safeModel, safeDevice);
+  const batFilename = oneClickSetup ? OPENVINO_SETUP_BAT_FILENAME : OPENVINO_LAUNCHER_BAT_FILENAME;
+  const zipFilename = oneClickSetup ? OPENVINO_SETUP_ZIP_FILENAME : OPENVINO_LAUNCHER_ZIP_FILENAME;
+  const batSource = generateOpenVinoNpuLauncherBat(safeModel, safeDevice, { extensionId });
   const readme = [
     `Gemini Nano Computer Use - OpenVINO ${safeDevice} 1-Step Launcher`,
     '',
     '手順:',
     '1. この ZIP ファイルをすべて展開（解凍）してください。',
-    `2. 展開したフォルダ内の「${OPENVINO_LAUNCHER_BAT_FILENAME}」をダブルクリックして実行してください。`,
-    `3. ローカル (127.0.0.1:11435) で OpenVINO GenAI (${safeDevice}) が起動すると、外部 GPU を使わずに Qwen 2.5 VL を実行できます。`
+    `2. 展開したフォルダ内の「${batFilename}」をダブルクリックして実行してください。`,
+    oneClickSetup
+      ? '3. 初回登録が完了すると、次回以降は Chrome UI 内のボタンからワンクリックで起動・停止できます。'
+      : `3. ローカル (127.0.0.1:11435) で OpenVINO GenAI (${safeDevice}) が起動すると、外部 GPU を使わずに Qwen 2.5 VL を実行できます。`
   ].join('\r\n') + '\r\n';
 
   const bytes = buildZipBytes([
-    { name: OPENVINO_LAUNCHER_BAT_FILENAME, data: batSource },
+    { name: batFilename, data: batSource },
     { name: 'README.txt', data: readme }
   ]);
   const dataUrl = `data:application/zip;base64,${uint8ArrayToBase64(bytes)}`;
   return {
-    filename: OPENVINO_LAUNCHER_ZIP_FILENAME,
+    filename: zipFilename,
     bytes,
     dataUrl
   };
@@ -837,7 +1220,7 @@ export class QwenLocalClient {
         activeDevice: targetDevice,
         multimodal: false,
         model: this.model,
-        message: `${devLabel} 用の OpenVINO ランタイム (127.0.0.1:11435) が未起動です。「${devLabel} ランタイム (.bat)」から起動してください（外部 GPU は使用しません）。`
+        message: `${devLabel} 用の OpenVINO ランタイム (127.0.0.1:11435) が未起動です。「ワンクリックで ${devLabel} 起動」から起動してください（外部 GPU は使用しません）。`
       };
     } finally {
       clearTimeout(timer);

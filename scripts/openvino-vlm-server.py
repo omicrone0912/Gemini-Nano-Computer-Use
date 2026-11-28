@@ -205,6 +205,19 @@ class OpenVinoHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "Invalid JSON body"})
             return
 
+        if self.path == "/api/shutdown":
+            client_ip = (self.client_address[0] if self.client_address else "")
+            origin = self.headers.get("Origin") or ""
+            origin_ok = (not origin) or origin.startswith(
+                ("chrome-extension://", "http://127.0.0.1", "http://localhost")
+            )
+            if client_ip not in ("127.0.0.1", "::1") or not origin_ok:
+                self._send_json(403, {"error": "Loopback only"})
+                return
+            self._send_json(200, {"ok": True, "status": "stopping"})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+
         if self.path == "/api/pull":
             model_tag = str(body.get("name") or "qwen2.5vl:3b")
             stream = bool(body.get("stream", True))

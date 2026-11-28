@@ -26,6 +26,7 @@ import {
   buildQwenInstallerZipPayload,
   generateOpenVinoPowerShellOneLiner,
   generateQwenPowerShellOneLiner,
+  hasExpectedFileExtension,
   resolveAiProvider,
   sendOpenVinoNativeHostCommand,
   startMonitoredChromeDownload
@@ -529,18 +530,63 @@ async function downloadQwenInstaller({ asZip = false, oneClickSetup = false } = 
       ? `OpenVINO (${targetDevice}) サーバーと ${model} の起動が完了します（外部 GPU は使われません）。`
       : `Ollama と ${model} の設定・取得が自動で完了します（完了すると自動で切り替わります）。`;
 
+  let blobUrl = '';
+  if (typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && payload.bytes) {
+    const blob = new Blob([payload.bytes], { type: payload.mimeType || 'application/octet-stream' });
+    blobUrl = URL.createObjectURL(blob);
+  }
+  const downloadUrl = blobUrl || payload.dataUrl;
+  let safetyRevokeTimer = blobUrl
+    ? setTimeout(() => {
+        const target = blobUrl;
+        blobUrl = '';
+        try {
+          URL.revokeObjectURL(target);
+        } catch {
+          // Ignore
+        }
+      }, 120000)
+    : null;
+  const scheduleRevokeBlob = (delayMs = 3000) => {
+    if (safetyRevokeTimer) {
+      clearTimeout(safetyRevokeTimer);
+      safetyRevokeTimer = null;
+    }
+    if (blobUrl) {
+      const target = blobUrl;
+      blobUrl = '';
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(target);
+        } catch {
+          // Ignore
+        }
+      }, delayMs);
+    }
+  };
+
+  if (chrome.runtime?.sendMessage) {
+    await chrome.runtime
+      .sendMessage({
+        type: MSG_TYPES.REGISTER_DOWNLOAD_FILENAME,
+        url: downloadUrl,
+        filename: payload.filename
+      })
+      .catch(() => {});
+  }
+
   if (chrome.downloads?.download) {
     try {
       const monitor = await startMonitoredChromeDownload({
         downloadsApi: chrome.downloads,
-        url: payload.dataUrl,
+        url: downloadUrl,
         filename: payload.filename,
-        saveAs: true,
+        saveAs: false,
         conflictAction: 'uniquify',
         onStarted: () => {
           const lead = useOneClickSetup
-            ? `初回のみ Chrome との連携登録が必要です。「${payload.filename}」を保存して1回だけ実行してください（登録後は UI 内からワンクリック起動・停止できます）。`
-            : `「${payload.filename}」の保存ダイアログを開きました。保存先を選んで「保存」を押してください。`;
+            ? `初回のみ Chrome との連携登録が必要です。「${payload.filename}」をダウンロードフォルダへ保存しています（保存後 1 回だけ実行すると、次回からは UI 内からワンクリック起動・停止できます）。`
+            : `「${payload.filename}」をダウンロードフォルダへ保存しています...`;
           setQwenHint(lead, { showZipFallback: !asZip });
         },
         onDanger: () => {
@@ -549,15 +595,26 @@ async function downloadQwenInstaller({ asZip = false, oneClickSetup = false } = 
             { tone: 'warning', showDownloadsPage: true, showZipFallback: !asZip }
           );
         },
-        onComplete: ({ downloadId }) => {
+        onComplete: ({ downloadId, filename: savedPath }) => {
           lastCompletedQwenDownloadId = downloadId;
+          scheduleRevokeBlob(2000);
+          if (!hasExpectedFileExtension(savedPath, payload.filename)) {
+            setQwenHint(
+              `保存されたファイル（${savedPath}）に「.bat」拡張子が付与されませんでした。拡張子を「${payload.filename}」に変更して実行するか、下の「ZIP版 (.zip) をDL」をお使いください。`,
+              { tone: 'warning', showFolder: true, showZipFallback: !asZip }
+            );
+            startQwenPoll();
+            return;
+          }
+          const savedLabel = savedPath || payload.filename;
           const runGuidance = asZip
-            ? `「${payload.filename}」を保存しました。ZIP を展開して中の「${batFileLabel}」をダブルクリックすると ${setupSummary}`
-            : `「${payload.filename}」を保存しました。ダブルクリックで1回だけ実行すると ${setupSummary}`;
+            ? `「${savedLabel}」を保存しました。ZIP を展開して中の「${batFileLabel}」をダブルクリックすると ${setupSummary}`
+            : `「${savedLabel}」を保存しました。ダブルクリックで1回だけ実行すると ${setupSummary}`;
           setQwenHint(runGuidance, { tone: 'ok', showFolder: true });
           startQwenPoll();
         },
         onInterrupted: ({ error, canceled }) => {
+          scheduleRevokeBlob(2000);
           if (canceled) {
             setQwenHint(
               '保存がキャンセルされました。もう一度押すか、「ZIP版 (.zip) をDL」または「コマンドコピー」をご利用ください。',
@@ -566,7 +623,14 @@ async function downloadQwenInstaller({ asZip = false, oneClickSetup = false } = 
             return;
           }
           if (!asZip && (error === 'NETWORK_FAILED' || error === 'SERVER_FAILED')) {
-            triggerAnchorFileDownload(payload.dataUrl, payload.filename);
+            const fallbackBlobUrl =
+              typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && payload.bytes
+                ? URL.createObjectURL(new Blob([payload.bytes], { type: payload.mimeType || 'application/octet-stream' }))
+                : payload.dataUrl;
+            triggerAnchorFileDownload(fallbackBlobUrl, payload.filename);
+            if (fallbackBlobUrl.startsWith('blob:')) {
+              setTimeout(() => URL.revokeObjectURL(fallbackBlobUrl), 10000);
+            }
             setQwenHint(
               '標準ダウンロードでエラーが発生したため別方式でダウンロードを試行しました。保存されない場合は「DL画面を開く」または「ZIP版 (.zip) をDL」をお試しください。',
               { tone: 'warning', showDownloadsPage: true, showZipFallback: true }
@@ -580,10 +644,14 @@ async function downloadQwenInstaller({ asZip = false, oneClickSetup = false } = 
           );
         }
       });
-      activeQwenDownloadCleanup = monitor.cancelMonitor;
+      activeQwenDownloadCleanup = () => {
+        monitor.cancelMonitor();
+        scheduleRevokeBlob(500);
+      };
       return;
     } catch {
-      triggerAnchorFileDownload(payload.dataUrl, payload.filename);
+      triggerAnchorFileDownload(downloadUrl, payload.filename);
+      scheduleRevokeBlob(10000);
       setQwenHint(
         `ブラウザ標準方式で「${payload.filename}」のダウンロードを開始しました。保存されない場合は「DL画面を開く」または「ZIP版 (.zip) をDL」をお試しください。`,
         { tone: 'warning', showDownloadsPage: true, showZipFallback: !asZip }
@@ -593,7 +661,8 @@ async function downloadQwenInstaller({ asZip = false, oneClickSetup = false } = 
     }
   }
 
-  triggerAnchorFileDownload(payload.dataUrl, payload.filename);
+  triggerAnchorFileDownload(downloadUrl, payload.filename);
+  scheduleRevokeBlob(10000);
   setQwenHint(
     `「${payload.filename}」のダウンロードを開始しました。実行すると ${setupSummary}`,
     { tone: 'ok' }

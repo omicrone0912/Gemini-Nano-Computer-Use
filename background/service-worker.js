@@ -12,6 +12,7 @@ import {
   sanitizePdfFilename
 } from '../shared/pdf-parser.js';
 import { SYSTEM_PROMPT } from '../shared/prompt-builder.js';
+import { resolveDeterminingDownloadSuggestion } from '../shared/qwen-client.js';
 import {
   clearRunProgressState,
   isLegacyMaxStepsRunState,
@@ -30,6 +31,20 @@ let viewerInterceptConfig = {
   enabled: true,
   fgRunActive: false
 };
+const pendingDownloadFilenames = new Map();
+
+function registerExpectedDownloadFilename(url = '', filename = '') {
+  const cleanUrl = String(url || '').trim();
+  const cleanFilename = String(filename || '').trim();
+  if (!cleanUrl || !cleanFilename) return;
+  const now = Date.now();
+  for (const [k, v] of pendingDownloadFilenames.entries()) {
+    if (!v || now - v.createdAt > 5 * 60 * 1000) {
+      pendingDownloadFilenames.delete(k);
+    }
+  }
+  pendingDownloadFilenames.set(cleanUrl, { filename: cleanFilename, createdAt: now });
+}
 
 const bgState = {
   running: false,
@@ -1209,6 +1224,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           sendResponse({ ok: true });
           break;
         }
+        case MSG_TYPES.REGISTER_DOWNLOAD_FILENAME: {
+          registerExpectedDownloadFilename(message.url, message.filename);
+          sendResponse({ ok: true });
+          break;
+        }
         case MSG_TYPES.INIT_WORKSPACE: {
           const initialTab =
             typeof message.tabId === 'number' ? await chrome.tabs.get(message.tabId).catch(() => null) : null;
@@ -1406,9 +1426,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 // Intercept direct downloads of supported viewer media while extension or agent is active
 chrome.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
-  // Never intercept downloads initiated by this extension itself (e.g. Save Locally / Print PDF / Templates)
-  if (!item || item.byExtensionId === chrome.runtime.id) {
-    suggest();
+  // Enforce exact filenames registered by this extension (e.g. .bat/.zip Blob downloads)
+  const ownDecision = resolveDeterminingDownloadSuggestion({
+    item,
+    pendingMap: pendingDownloadFilenames,
+    ownExtensionId: chrome.runtime.id
+  });
+  if (ownDecision.handled) {
+    if (ownDecision.suggestion) {
+      suggest(ownDecision.suggestion);
+    } else {
+      suggest();
+    }
     return false;
   }
 

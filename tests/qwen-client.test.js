@@ -22,8 +22,10 @@ import {
   generateOpenVinoPowerShellOneLiner,
   generateQwenPowerShellOneLiner,
   generateQwenWindowsInstallerBat,
+  hasExpectedFileExtension,
   isPendingDownloadDanger,
   resolveAiProvider,
+  resolveDeterminingDownloadSuggestion,
   sendOpenVinoNativeHostCommand,
   startMonitoredChromeDownload,
   validateLocalOllamaEndpoint
@@ -582,4 +584,59 @@ test('1-click OpenVINO setup builders embed Native Messaging host registration a
   assert.match(psCmd, /HKCU:\\Software\\Google\\Chrome\\NativeMessagingHosts\\com\.nanocu\.openvino_host/);
   assert.match(psCmd, new RegExp(`chrome-extension://${extId}/`));
   assert.match(psCmd, /--start-detached/);
+});
+
+test('resolveDeterminingDownloadSuggestion preserves .bat/.zip filenames and hasExpectedFileExtension detects stripped extensions', () => {
+  const pendingMap = new Map([
+    [
+      'blob:chrome-extension://abcdefghijklmnop/1234',
+      { filename: 'setup-openvino-1click.bat', createdAt: Date.now() }
+    ]
+  ]);
+
+  // Even when Chrome passes a stripped filename like "download", onDeterminingFilename restores .bat
+  const restored = resolveDeterminingDownloadSuggestion({
+    item: {
+      url: 'blob:chrome-extension://abcdefghijklmnop/1234',
+      filename: 'download',
+      byExtensionId: 'abcdefghijklmnop'
+    },
+    pendingMap,
+    ownExtensionId: 'abcdefghijklmnop'
+  });
+  assert.equal(restored.handled, true);
+  assert.deepEqual(restored.suggestion, {
+    filename: 'setup-openvino-1click.bat',
+    conflictAction: 'uniquify'
+  });
+
+  // Own downloads without pending registration still bypass media viewer interception cleanly
+  const ownUnlisted = resolveDeterminingDownloadSuggestion({
+    item: {
+      url: 'https://example.com/other.pdf',
+      filename: 'other.pdf',
+      byExtensionId: 'abcdefghijklmnop'
+    },
+    pendingMap,
+    ownExtensionId: 'abcdefghijklmnop'
+  });
+  assert.equal(ownUnlisted.handled, true);
+  assert.equal(ownUnlisted.suggestion, null);
+
+  // External website downloads remain unhandled so media viewer interceptor runs
+  const external = resolveDeterminingDownloadSuggestion({
+    item: {
+      url: 'https://example.com/video.mp4',
+      filename: 'video.mp4',
+      byExtensionId: ''
+    },
+    pendingMap,
+    ownExtensionId: 'abcdefghijklmnop'
+  });
+  assert.equal(external.handled, false);
+
+  assert.equal(hasExpectedFileExtension('C:\\Users\\user\\Downloads\\setup-openvino-1click.bat', 'setup-openvino-1click.bat'), true);
+  assert.equal(hasExpectedFileExtension('C:\\Users\\user\\Downloads\\setup-openvino-1click (1).bat', 'setup-openvino-1click.bat'), true);
+  assert.equal(hasExpectedFileExtension('C:\\Users\\user\\Downloads\\setup-openvino-1click', 'setup-openvino-1click.bat'), false);
+  assert.equal(hasExpectedFileExtension('C:\\Users\\user\\Downloads\\download', 'install-qwen25vl.bat'), false);
 });

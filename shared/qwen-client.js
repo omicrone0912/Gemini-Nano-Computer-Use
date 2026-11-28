@@ -1,5 +1,5 @@
 import { ACTION_RESPONSE_SCHEMA, parseActionResponse } from './action-schema.js';
-import { INFERENCE_ENGINES, QWEN_USAGE_MODES } from './constants.js';
+import { INFERENCE_ENGINES, MSG_TYPES, QWEN_USAGE_MODES } from './constants.js';
 import {
   OPENVINO_DEFAULT_ENDPOINT,
   resolveInferenceExecution
@@ -27,16 +27,27 @@ export const QWEN_MODEL_OPTIONS = Object.freeze([
 export function resolveAiProvider({
   useQwenFallback = false,
   qwenUsageMode = QWEN_USAGE_MODES.FALLBACK,
-  nanoStatus = 'unavailable'
+  nanoStatus = 'unavailable',
+  inferenceEngine = INFERENCE_ENGINES.AUTO
 } = {}) {
+  const needsExplicitLocalDevice =
+    inferenceEngine === INFERENCE_ENGINES.CPU ||
+    inferenceEngine === INFERENCE_ENGINES.NPU ||
+    inferenceEngine === INFERENCE_ENGINES.GPU_INTEGRATED;
+
   if (!useQwenFallback) {
-    return {
+    const base = {
       provider: 'nano',
       useQwenNow: false,
       useQwenFallback: false,
       mode: 'disabled'
     };
+    if (needsExplicitLocalDevice) {
+      return { ...base, blockedByNanoGpuOnly: true };
+    }
+    return base;
   }
+
   const mode =
     qwenUsageMode === QWEN_USAGE_MODES.ALWAYS ? QWEN_USAGE_MODES.ALWAYS : QWEN_USAGE_MODES.FALLBACK;
   if (mode === QWEN_USAGE_MODES.ALWAYS) {
@@ -47,12 +58,129 @@ export function resolveAiProvider({
       mode
     };
   }
+  if (needsExplicitLocalDevice) {
+    return {
+      provider: 'qwen_local',
+      useQwenNow: true,
+      useQwenFallback: true,
+      mode,
+      forcedByInferenceEngine: true
+    };
+  }
   const useQwenNow = nanoStatus !== 'available';
   return {
     provider: useQwenNow ? 'qwen_local' : 'auto',
     useQwenNow,
     useQwenFallback: true,
     mode
+  };
+}
+
+export function createStickyOffscreenClientAdapter({
+  ensureOffscreen,
+  sendMessage,
+  defaultInit = {}
+} = {}) {
+  let stickyConfig = { ...defaultInit };
+  let initialized = false;
+  let cachedInit = null;
+
+  const mergeDefined = (base, overrides = {}) => {
+    const next = { ...base };
+    for (const [k, v] of Object.entries(overrides || {})) {
+      if (v !== undefined) {
+        next[k] = v;
+      }
+    }
+    return next;
+  };
+
+  return {
+    async initialize(overrides = {}) {
+      const nextProvider = overrides.provider;
+      const nextEngine = overrides.inferenceEngine;
+      const nextModel = overrides.qwenModel;
+      const configChanged =
+        (nextProvider !== undefined && nextProvider !== stickyConfig.provider) ||
+        (nextEngine !== undefined && nextEngine !== stickyConfig.inferenceEngine) ||
+        (nextModel !== undefined && nextModel !== stickyConfig.qwenModel);
+
+      stickyConfig = mergeDefined(stickyConfig, overrides);
+
+      if (initialized && cachedInit && !configChanged) {
+        return cachedInit;
+      }
+
+      if (typeof ensureOffscreen === 'function') {
+        await ensureOffscreen();
+      }
+      const res = await sendMessage({
+        target: 'offscreen',
+        type: MSG_TYPES.OFFSCREEN_NANO_INIT,
+        useVision: Boolean(stickyConfig.useVision),
+        systemPrompt: stickyConfig.systemPrompt || SYSTEM_PROMPT,
+        provider: stickyConfig.provider || 'auto',
+        useQwenFallback: Boolean(stickyConfig.useQwenFallback),
+        qwenModel: stickyConfig.qwenModel,
+        qwenEndpoint: stickyConfig.qwenEndpoint,
+        inferenceEngine: stickyConfig.inferenceEngine,
+        deviceDetection: stickyConfig.deviceDetection || null,
+        systemHardware: stickyConfig.systemHardware || null
+      });
+      if (!res?.ok) {
+        throw new Error(res?.error || 'Offscreen AI の初期化に失敗しました。');
+      }
+      initialized = true;
+      cachedInit = {
+        multimodal: Boolean(res.multimodal),
+        apiVariant: res.apiVariant,
+        backend: res.backend || null,
+        activeDevice: res.activeDevice || null,
+        inferenceEngine: res.inferenceEngine || stickyConfig.inferenceEngine || null,
+        model: res.model || stickyConfig.qwenModel || null
+      };
+      return cachedInit;
+    },
+
+    async decideAction({ promptText, image, referenceImages = [], signal } = {}) {
+      if (signal?.aborted) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      const onAbort = () => {
+        Promise.resolve(
+          sendMessage({ target: 'offscreen', type: MSG_TYPES.OFFSCREEN_NANO_ABORT })
+        ).catch(() => {});
+      };
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+      try {
+        const res = await sendMessage({
+          target: 'offscreen',
+          type: MSG_TYPES.OFFSCREEN_NANO_DECIDE,
+          promptText,
+          rawScreenshotDataUrl: image?.rawScreenshotDataUrl || null,
+          snapshot: image?.snapshot || null,
+          maxImageWidth: image?.maxImageWidth || 768,
+          referenceImages: Array.isArray(referenceImages) ? referenceImages : []
+        });
+        if (!res?.ok) {
+          if (res?.aborted) {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            throw err;
+          }
+          throw new Error(res?.error || 'Offscreen 推論に失敗しました。');
+        }
+        return {
+          action: res.action,
+          usage: res.usage,
+          previewDataUrl: res.previewDataUrl || null
+        };
+      } finally {
+        signal?.removeEventListener?.('abort', onAbort);
+      }
+    }
   };
 }
 
@@ -165,6 +293,7 @@ export function buildQwenInstallerBatPayload(model = QWEN_DEFAULT_MODEL) {
   const dataUrl = `data:application/octet-stream;base64,${uint8ArrayToBase64(bytes)}`;
   return {
     filename: QWEN_INSTALLER_BAT_FILENAME,
+    mimeType: 'application/octet-stream',
     batSource,
     bytes,
     dataUrl
@@ -190,6 +319,7 @@ export function buildQwenInstallerZipPayload(model = QWEN_DEFAULT_MODEL) {
   const dataUrl = `data:application/zip;base64,${uint8ArrayToBase64(bytes)}`;
   return {
     filename: QWEN_INSTALLER_ZIP_FILENAME,
+    mimeType: 'application/zip',
     bytes,
     dataUrl
   };
@@ -393,7 +523,10 @@ WIN_DETACHED = 0x00000008 | 0x08000000 | 0x00000200
 WIN_NO_WINDOW = 0x08000000
 
 def sanitize_device(d):
-    return "GPU" if str(d or "").strip().upper() == "GPU" else "NPU"
+    u = str(d or "").strip().upper()
+    if u in ("CPU", "GPU", "NPU"):
+        return u
+    return "NPU"
 
 def sanitize_model(m):
     return "qwen2.5vl:7b" if str(m or "").strip() == "qwen2.5vl:7b" else "qwen2.5vl:3b"
@@ -836,6 +969,7 @@ export function buildOpenVinoLauncherBatPayload(
   const dataUrl = `data:application/octet-stream;base64,${uint8ArrayToBase64(bytes)}`;
   return {
     filename: oneClickSetup ? OPENVINO_SETUP_BAT_FILENAME : OPENVINO_LAUNCHER_BAT_FILENAME,
+    mimeType: 'application/octet-stream',
     batSource,
     bytes,
     dataUrl
@@ -870,9 +1004,51 @@ export function buildOpenVinoLauncherZipPayload(
   const dataUrl = `data:application/zip;base64,${uint8ArrayToBase64(bytes)}`;
   return {
     filename: zipFilename,
+    mimeType: 'application/zip',
     bytes,
     dataUrl
   };
+}
+
+export function hasExpectedFileExtension(savedPath = '', expectedFilename = '') {
+  const expectedMatch = String(expectedFilename || '').trim().match(/(\.[a-z0-9]{1,10})$/i);
+  if (!expectedMatch) return true;
+  const actual = String(savedPath || '').trim();
+  if (!actual) return true;
+  return actual.toLowerCase().endsWith(expectedMatch[1].toLowerCase());
+}
+
+export function resolveDeterminingDownloadSuggestion({
+  item,
+  pendingMap,
+  ownExtensionId = ''
+} = {}) {
+  if (!item) {
+    return { handled: true, suggestion: null };
+  }
+
+  const candidates = [item.url, item.finalUrl].filter((u) => typeof u === 'string' && u.length > 0);
+  if (pendingMap && typeof pendingMap.get === 'function') {
+    for (const key of candidates) {
+      const entry = pendingMap.get(key);
+      const expected = typeof entry === 'string' ? entry : entry?.filename;
+      if (expected) {
+        return {
+          handled: true,
+          suggestion: {
+            filename: expected,
+            conflictAction: 'uniquify'
+          }
+        };
+      }
+    }
+  }
+
+  if (ownExtensionId && item.byExtensionId === ownExtensionId) {
+    return { handled: true, suggestion: null };
+  }
+
+  return { handled: false, suggestion: null };
 }
 
 export function isPendingDownloadDanger(danger) {
@@ -1087,6 +1263,7 @@ export class QwenLocalClient {
     this.multimodalEnabled = true;
     this.apiVariant = 'OllamaQwen25VL';
     this.activeAbortController = null;
+    this._useOpenVinoForCpu = false;
   }
 
   configure({ endpoint, openvinoEndpoint, model, inferenceEngine, deviceDetection } = {}) {
@@ -1101,9 +1278,43 @@ export class QwenLocalClient {
     }
     if (inferenceEngine !== undefined && inferenceEngine) {
       this.inferenceEngine = String(inferenceEngine);
+      this._useOpenVinoForCpu = false;
     }
     if (deviceDetection !== undefined) {
       this.deviceDetection = deviceDetection;
+    }
+  }
+
+  async ensureOllamaCpuUnloaded(signal) {
+    if (!this.fetch) return false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    const onExternalAbort = () => controller.abort();
+    signal?.addEventListener?.('abort', onExternalAbort, { once: true });
+    try {
+      const resp = await this.fetch(`${this.endpoint}/api/ps`, {
+        method: 'GET',
+        signal: controller.signal
+      });
+      if (!resp.ok) return false;
+      const data = await resp.json().catch(() => null);
+      const running = Array.isArray(data?.models) ? data.models : [];
+      const loadedOnGpu = running.some(
+        (m) => modelMatchesTag(m?.name || m?.model, this.model) && Number(m?.size_vram || 0) > 0
+      );
+      if (!loadedOnGpu) return false;
+      await this.fetch(`${this.endpoint}/api/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: this.model, keep_alive: 0 }),
+        signal: controller.signal
+      }).catch(() => {});
+      return true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onExternalAbort);
     }
   }
 

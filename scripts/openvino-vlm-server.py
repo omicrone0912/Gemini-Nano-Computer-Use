@@ -19,6 +19,7 @@ MODEL_REPO_MAP = {
     "qwen2.5vl:7b": "OpenVINO/Qwen2.5-VL-7B-Instruct-int4-ov",
 }
 
+SERVER_VERSION = 2
 DEFAULT_ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "NanoCU-OpenVINO"
 MODELS_DIR = DEFAULT_ROOT / "models"
 CACHE_DIR = DEFAULT_ROOT / "cache"
@@ -115,17 +116,30 @@ def get_or_load_pipeline(model_tag: str, target_device: str):
         import openvino_genai as ov_genai
 
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        config = {"CACHE_DIR": str(CACHE_DIR)}
+        configs = []
         if target_device.upper().startswith("NPU"):
-            config["DEVICE_PROPERTIES"] = {
-                "NPU": {
-                    "MAX_PROMPT_LEN": 4096,
-                    "MIN_RESPONSE_LEN": 256,
+            configs.append(
+                {
+                    "CACHE_DIR": str(CACHE_DIR),
+                    "DEVICE_PROPERTIES": {
+                        "NPU": {
+                            "MAX_PROMPT_LEN": 4096,
+                            "MIN_RESPONSE_LEN": 256,
+                        }
+                    },
                 }
-            }
-        try:
-            pipe = ov_genai.VLMPipeline(str(mdir), target_device, **config)
-        except Exception:
+            )
+        configs.append({"CACHE_DIR": str(CACHE_DIR)})
+
+        pipe = None
+        last_exc = None
+        for cfg in configs:
+            try:
+                pipe = ov_genai.VLMPipeline(str(mdir), target_device, **cfg)
+                break
+            except Exception as exc:
+                last_exc = exc
+        if pipe is None:
             pipe = ov_genai.VLMPipeline(str(mdir), target_device)
 
         _pipelines[cache_key] = pipe
@@ -142,7 +156,7 @@ def decode_base64_image_tensor(b64_data: str, max_edge: int = 512):
     img = Image.open(io.BytesIO(raw)).convert("RGB")
     if max(img.size) > max_edge:
         img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-    arr = np.asarray(img, dtype=np.uint8)
+    arr = np.ascontiguousarray(img, dtype=np.uint8)
     if arr.ndim == 3:
         arr = np.expand_dims(arr, axis=0)
     return ov.Tensor(arr)
@@ -210,6 +224,7 @@ class OpenVinoHandler(BaseHTTPRequestHandler):
                     200,
                     {
                         "ok": True,
+                        "serverVersion": SERVER_VERSION,
                         "backend": "openvino_genai",
                         "devices": devices,
                         "deviceNames": device_names,

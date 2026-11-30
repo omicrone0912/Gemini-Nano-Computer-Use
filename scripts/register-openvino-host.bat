@@ -63,7 +63,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$obj = @{ name = 'com.na
 reg add "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.nanocu.openvino_host" /ve /t REG_SZ /d "%HOST_MANIFEST%" /f >nul
 
 echo [4/4] Starting OpenVINO (%DEVICE% / %MODEL%) in background...
-"%VENV_DIR%\Scripts\python.exe" "%HOST_PY%" --start-detached --port 11435 --device %DEVICE% --model %MODEL%
+"%VENV_DIR%\Scripts\python.exe" "%HOST_PY%" --start-detached --restart --port 11435 --device %DEVICE% --model %MODEL%
 echo.
 echo Registration & background launch complete! You can now start/stop OpenVINO with 1 click inside Chrome.
 pause

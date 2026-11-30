@@ -5,6 +5,7 @@ for Gemini Nano Computer Use local OpenVINO NPU / iGPU runtime (127.0.0.1:11435)
 """
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -217,6 +219,51 @@ def start_runtime_detached(device: str, model_tag: str) -> dict:
     }
 
 
+def kill_pid_tree(pid: int):
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=WIN_NO_WINDOW,
+                timeout=5,
+            )
+        else:
+            os.kill(pid, 15)
+    except Exception:
+        pass
+
+
+def kill_port_listener(port: int):
+    if sys.platform != "win32":
+        return
+    try:
+        res = subprocess.run(
+            ["netstat", "-ano", "-p", "TCP"],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            creationflags=WIN_NO_WINDOW,
+            timeout=5,
+        )
+        pids = set()
+        pattern = re.compile(rf"127\.0\.0\.1:{port}\b.*\bLISTENING\s+(\d+)\s*$", re.IGNORECASE)
+        for line in (res.stdout or "").splitlines():
+            m = pattern.search(line.strip())
+            if m:
+                pid_val = int(m.group(1))
+                if pid_val > 0 and pid_val != os.getpid():
+                    pids.add(pid_val)
+        for pid_val in pids:
+            kill_pid_tree(pid_val)
+    except Exception:
+        pass
+
+
 def stop_runtime() -> dict:
     try:
         req = urllib.request.Request(
@@ -233,20 +280,15 @@ def stop_runtime() -> dict:
     pid_info = read_pid_info()
     pid = pid_info.get("pid") if pid_info else None
     if isinstance(pid, int) and pid > 0 and is_pid_alive(pid):
-        try:
-            if sys.platform == "win32":
-                subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=WIN_NO_WINDOW,
-                    timeout=5,
-                )
-            else:
-                os.kill(pid, 15)
-        except Exception:
-            pass
+        kill_pid_tree(pid)
+
+    if probe_health(0.5):
+        kill_port_listener(HOST_PORT)
+
+    for _ in range(12):
+        if not probe_health(0.4):
+            break
+        time.sleep(0.25)
 
     try:
         if PID_FILE.exists():
@@ -255,6 +297,26 @@ def stop_runtime() -> dict:
         pass
 
     return {"ok": True, "status": "stopped", "port": HOST_PORT}
+
+
+def upgrade_runtime(device: str, model_tag: str, server_b64: str = "", host_b64: str = "") -> dict:
+    DEFAULT_ROOT.mkdir(parents=True, exist_ok=True)
+    if server_b64:
+        SERVER_PY.write_bytes(base64.b64decode(server_b64))
+    if host_b64:
+        host_bytes = base64.b64decode(host_b64)
+        (DEFAULT_ROOT / "openvino-native-host.py").write_bytes(host_bytes)
+        cur_host = Path(__file__).resolve()
+        if cur_host != (DEFAULT_ROOT / "openvino-native-host.py"):
+            try:
+                cur_host.write_bytes(host_bytes)
+            except Exception:
+                pass
+    stop_runtime()
+    res = start_runtime_detached(device, model_tag)
+    if isinstance(res, dict):
+        res["upgraded"] = True
+    return res
 
 
 def status_runtime() -> dict:
@@ -287,6 +349,13 @@ def handle_native_message(msg: dict) -> dict:
         return start_runtime_detached(device, model_tag)
     if action == "stop":
         return stop_runtime()
+    if action == "upgrade":
+        return upgrade_runtime(
+            device,
+            model_tag,
+            str((msg or {}).get("serverSourceB64") or ""),
+            str((msg or {}).get("hostSourceB64") or ""),
+        )
     return {"ok": False, "error": f"Unknown action: {action}"}
 
 
@@ -379,6 +448,7 @@ def main():
     parser = argparse.ArgumentParser(add_help=True)
     parser.add_argument("--bootstrap", action="store_true")
     parser.add_argument("--start-detached", action="store_true")
+    parser.add_argument("--restart", action="store_true")
     parser.add_argument("--port", type=int, default=HOST_PORT)
     parser.add_argument("--device", default="NPU")
     parser.add_argument("--model", default="qwen2.5vl:3b")
@@ -395,6 +465,8 @@ def main():
             sys.exit(1)
 
     if args.start_detached:
+        if args.restart:
+            stop_runtime()
         res = start_runtime_detached(device, model_tag)
         print(json.dumps(res, ensure_ascii=False), flush=True)
         sys.exit(0 if res.get("ok") else 1)

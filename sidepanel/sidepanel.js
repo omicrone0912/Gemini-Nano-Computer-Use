@@ -26,6 +26,7 @@ import {
   buildQwenInstallerZipPayload,
   generateOpenVinoPowerShellOneLiner,
   generateQwenPowerShellOneLiner,
+  getOpenVinoUpgradePayloads,
   hasExpectedFileExtension,
   resolveAiProvider,
   sendOpenVinoNativeHostCommand,
@@ -535,7 +536,8 @@ function getOpenVinoContext() {
   const isOpenVino =
     resolvedEngine.requiresOpenVino ||
     qwenAvailability?.status === 'needs_npu_runtime' ||
-    qwenAvailability?.status === 'device_missing';
+    qwenAvailability?.status === 'device_missing' ||
+    qwenAvailability?.status === 'needs_server_update';
   const targetDevice = resolvedEngine.openvinoDevice || qwenAvailability?.activeDevice || 'NPU';
   const devLabel = targetDevice === 'GPU' ? 'CPU内蔵 GPU' : targetDevice;
   return { isOpenVino, targetDevice, devLabel, model };
@@ -778,7 +780,66 @@ function startQwenPoll({
   }, intervalMs);
 }
 
+async function upgradeOpenVinoOneClick({ openedFromStatusCard = false } = {}) {
+  const { targetDevice, devLabel, model } = getOpenVinoContext();
+  if (els.installQwenBtn) els.installQwenBtn.disabled = true;
+  if (els.quickLaunchRuntimeBtn) els.quickLaunchRuntimeBtn.disabled = true;
+
+  try {
+    const res = await sendOpenVinoNativeHostCommand({
+      runtimeApi: chrome.runtime,
+      action: 'upgrade',
+      model,
+      device: targetDevice,
+      ...getOpenVinoUpgradePayloads()
+    });
+
+    if (res.ok) {
+      els.qwenStatusDot.className = 'status-dot';
+      els.qwenStatusText.textContent = `OpenVINO (${devLabel}) ランタイムを最新版へ更新・再起動しています...`;
+      if (openedFromStatusCard) {
+        els.statusDot.className = 'status-dot';
+        els.statusText.textContent = `OpenVINO (${devLabel}) ランタイムを最新版へ更新・再起動しています...`;
+      }
+      setQwenHint(
+        `OpenVINO (${devLabel}) ランタイムを最新版へ更新して再起動しています。完了すると自動的に接続されます。`,
+        { tone: 'ok' }
+      );
+      startQwenPoll({
+        intervalMs: 2000,
+        maxMs: 5 * 60 * 1000,
+        pollNativeHostStatus: true,
+        deviceLabel: devLabel
+      });
+      return;
+    }
+
+    // Old v1 Native Host does not recognize `upgrade` yet -> stop old server and provide fresh setup .bat once
+    await sendOpenVinoNativeHostCommand({ runtimeApi: chrome.runtime, action: 'stop' }).catch(() => null);
+    await fetch(`${OPENVINO_DEFAULT_ENDPOINT}/api/shutdown`, { method: 'POST' }).catch(() => null);
+    if (openedFromStatusCard) {
+      openSettingsModal();
+    }
+    await downloadQwenInstaller({ asZip: false, oneClickSetup: true });
+    setQwenHint(
+      `旧 OpenVINO サーバーを停止し、最新版アップデータ「${OPENVINO_SETUP_BAT_FILENAME}」をダウンロードしました。1 回実行するとサーバーと連携ホストの両方が最新版に更新され、今後は UI 内のワンクリックだけで更新・再起動できます。`,
+      { tone: 'warning', showFolder: true, showDownloadsPage: true, showZipFallback: true }
+    );
+  } finally {
+    if (els.installQwenBtn) {
+      els.installQwenBtn.disabled = qwenAvailability?.status === 'available';
+    }
+    if (els.quickLaunchRuntimeBtn) {
+      els.quickLaunchRuntimeBtn.disabled = false;
+    }
+  }
+}
+
 async function launchOpenVinoOneClick({ openedFromStatusCard = false } = {}) {
+  if (qwenAvailability?.status === 'needs_server_update') {
+    await upgradeOpenVinoOneClick({ openedFromStatusCard });
+    return;
+  }
   const { targetDevice, devLabel, model } = getOpenVinoContext();
   if (els.installQwenBtn) els.installQwenBtn.disabled = true;
   if (els.quickLaunchRuntimeBtn) els.quickLaunchRuntimeBtn.disabled = true;
@@ -906,6 +967,11 @@ async function refreshQwenAvailability() {
     els.installQwenBtn.textContent = `1ステップで取得 (${model})`;
     els.installQwenBtn.disabled = false;
     clearQwenHint();
+  } else if (status === 'needs_server_update') {
+    els.qwenStatusDot.className = 'status-dot error';
+    els.installQwenBtn.textContent = 'ランタイムを最新版へ更新';
+    els.installQwenBtn.disabled = false;
+    setQwenHint(message, { tone: 'warning' });
   } else if (status === 'needs_npu_runtime' || status === 'device_missing') {
     els.qwenStatusDot.className = 'status-dot error';
     els.installQwenBtn.textContent =
@@ -963,8 +1029,16 @@ async function refreshAvailability() {
   const qwenReady = Boolean(qwenActive && qwenRes?.status === 'available');
   const needsOpenVinoLaunch = Boolean(
     qwenActive &&
-      (qwenRes?.status === 'needs_npu_runtime' || qwenRes?.status === 'device_missing')
+      (qwenRes?.status === 'needs_npu_runtime' ||
+        qwenRes?.status === 'device_missing' ||
+        qwenRes?.status === 'needs_server_update')
   );
+  const openVinoActionLabel =
+    qwenRes?.status === 'needs_server_update'
+      ? 'ランタイムを最新版へ更新'
+      : qwenRes?.activeDevice === 'GPU'
+        ? 'ワンクリックで内蔵GPU起動'
+        : 'ワンクリックで NPU 起動';
 
   if (qwenForced && qwenReady) {
     els.statusDot.classList.add('ok');
@@ -981,8 +1055,7 @@ async function refreshAvailability() {
       ? qwenRes.message
       : `Qwen 2.5 VL（${INFERENCE_ENGINE_LABELS[selectedEngine] || 'ローカル指定'}）が必要です。右上の設定 (⚙) から導入・起動してください。`;
     if (needsOpenVinoLaunch) {
-      els.quickLaunchRuntimeBtn.textContent =
-        qwenRes?.activeDevice === 'GPU' ? 'ワンクリックで内蔵GPU起動' : 'ワンクリックで NPU 起動';
+      els.quickLaunchRuntimeBtn.textContent = openVinoActionLabel;
       els.quickLaunchRuntimeBtn.classList.remove('hidden');
     }
     els.openSettingsFromStatusBtn.classList.remove('hidden');
@@ -1009,8 +1082,7 @@ async function refreshAvailability() {
       ? qwenRes.message
       : 'Gemini Nano が利用できません。右上の設定 (⚙) から Qwen 2.5 VL を導入してください。';
     if (needsOpenVinoLaunch) {
-      els.quickLaunchRuntimeBtn.textContent =
-        qwenRes?.activeDevice === 'GPU' ? 'ワンクリックで内蔵GPU起動' : 'ワンクリックで NPU 起動';
+      els.quickLaunchRuntimeBtn.textContent = openVinoActionLabel;
       els.quickLaunchRuntimeBtn.classList.remove('hidden');
     }
     els.openSettingsFromStatusBtn.classList.remove('hidden');
@@ -1906,6 +1978,11 @@ els.installQwenBtn.addEventListener('click', async () => {
       });
       setQwenDownloadProgress(100, false);
       await refreshAvailability();
+      return;
+    }
+
+    if (qwenAvailability?.status === 'needs_server_update') {
+      await upgradeOpenVinoOneClick({ openedFromStatusCard: false });
       return;
     }
 

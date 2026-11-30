@@ -18,6 +18,7 @@ export const OPENVINO_LAUNCHER_ZIP_FILENAME = 'start-openvino-npu.zip';
 export const OPENVINO_NATIVE_HOST_NAME = 'com.nanocu.openvino_host';
 export const OPENVINO_SETUP_BAT_FILENAME = 'setup-openvino-1click.bat';
 export const OPENVINO_SETUP_ZIP_FILENAME = 'setup-openvino-1click.zip';
+export const OPENVINO_MIN_SERVER_VERSION = 2;
 
 export const QWEN_MODEL_OPTIONS = Object.freeze([
   { value: 'qwen2.5vl:3b', label: 'Qwen 2.5 VL 3B（軽量・推奨 約3.2GB）' },
@@ -363,6 +364,7 @@ MODEL_REPO_MAP = {
     "qwen2.5vl:3b": "llmware/Qwen2.5-VL-3B-Instruct-ov-int4-npu",
     "qwen2.5vl:7b": "OpenVINO/Qwen2.5-VL-7B-Instruct-int4-ov",
 }
+SERVER_VERSION = 2
 ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "NanoCU-OpenVINO"
 MODELS_DIR = ROOT / "models"
 CACHE_DIR = ROOT / "cache"
@@ -437,12 +439,18 @@ def get_pipe(tag, dev):
             return _pipes[(tag, dev)]
         import openvino_genai as ov_genai
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cfg = {"CACHE_DIR": str(CACHE_DIR)}
+        cfgs = []
         if dev.upper().startswith("NPU"):
-            cfg["DEVICE_PROPERTIES"] = {"NPU": {"MAX_PROMPT_LEN": 4096, "MIN_RESPONSE_LEN": 256}}
-        try:
-            p = ov_genai.VLMPipeline(str(d), dev, **cfg)
-        except Exception:
+            cfgs.append({"CACHE_DIR": str(CACHE_DIR), "DEVICE_PROPERTIES": {"NPU": {"MAX_PROMPT_LEN": 4096, "MIN_RESPONSE_LEN": 256}}})
+        cfgs.append({"CACHE_DIR": str(CACHE_DIR)})
+        p = None
+        for cfg in cfgs:
+            try:
+                p = ov_genai.VLMPipeline(str(d), dev, **cfg)
+                break
+            except Exception:
+                pass
+        if p is None:
             p = ov_genai.VLMPipeline(str(d), dev)
         _pipes[(tag, dev)] = p
         return p
@@ -454,7 +462,7 @@ def decode_img(b64, max_edge=512):
     img = Image.open(io.BytesIO(base64.b64decode(cleaned))).convert("RGB")
     if max(img.size) > max_edge:
         img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-    arr = np.asarray(img, dtype=np.uint8)
+    arr = np.ascontiguousarray(img, dtype=np.uint8)
     if arr.ndim == 3:
         arr = np.expand_dims(arr, axis=0)
     return ov.Tensor(arr)
@@ -485,7 +493,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/api/tags", "/api/health"):
             try:
                 devs, names = get_devices()
-                self._json(200, {"ok": True, "backend": "openvino_genai", "devices": devs, "deviceNames": names, "defaultDevice": self.server.default_device, "models": installed_models()})
+                self._json(200, {"ok": True, "serverVersion": SERVER_VERSION, "backend": "openvino_genai", "devices": devs, "deviceNames": names, "defaultDevice": self.server.default_device, "models": installed_models()})
             except Exception as e:
                 self._json(500, {"ok": False, "error": str(e)})
             return
@@ -557,7 +565,7 @@ if __name__ == "__main__":
     main()
 `;
 
-const OPENVINO_NATIVE_HOST_PY_SOURCE = `import argparse, json, os, re, shutil, struct, subprocess, sys, urllib.request
+const OPENVINO_NATIVE_HOST_PY_SOURCE = `import argparse, base64, json, os, re, shutil, struct, subprocess, sys, time, urllib.request
 from pathlib import Path
 
 HOST_PORT = 11435
@@ -683,6 +691,35 @@ def start_detached(device, tag):
     pid = spawn_detached(cmd, device, tag)
     return {"ok": True, "status": "starting", "pid": pid, "port": HOST_PORT, "device": device, "model": tag, "logPath": str(LOG_FILE)}
 
+def kill_pid_tree(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=WIN_NO_WINDOW, timeout=5)
+        else:
+            os.kill(pid, 15)
+    except Exception:
+        pass
+
+def kill_port_listener(port):
+    if sys.platform != "win32":
+        return
+    try:
+        r = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, stdin=subprocess.DEVNULL, creationflags=WIN_NO_WINDOW, timeout=5)
+        pids = set()
+        pat = re.compile(rf"127\\.0\\.0\\.1:{port}\\b.*\\bLISTENING\\s+(\\d+)\\s*$", re.IGNORECASE)
+        for ln in (r.stdout or "").splitlines():
+            m = pat.search(ln.strip())
+            if m:
+                pv = int(m.group(1))
+                if pv > 0 and pv != os.getpid():
+                    pids.add(pv)
+        for pv in pids:
+            kill_pid_tree(pv)
+    except Exception:
+        pass
+
 def stop_runtime():
     try:
         req = urllib.request.Request(f"http://127.0.0.1:{HOST_PORT}/api/shutdown", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
@@ -692,19 +729,38 @@ def stop_runtime():
     pi = read_pid()
     pid = pi.get("pid") if pi else None
     if isinstance(pid, int) and pid > 0 and pid_alive(pid):
-        try:
-            if sys.platform == "win32":
-                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=WIN_NO_WINDOW, timeout=5)
-            else:
-                os.kill(pid, 15)
-        except Exception:
-            pass
+        kill_pid_tree(pid)
+    if probe_health(0.5):
+        kill_port_listener(HOST_PORT)
+    for _ in range(12):
+        if not probe_health(0.4):
+            break
+        time.sleep(0.25)
     try:
         if PID_FILE.exists():
             PID_FILE.unlink()
     except Exception:
         pass
     return {"ok": True, "status": "stopped", "port": HOST_PORT}
+
+def upgrade_runtime(device, tag, server_b64="", host_b64=""):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    if server_b64:
+        SERVER_PY.write_bytes(base64.b64decode(server_b64))
+    if host_b64:
+        hb = base64.b64decode(host_b64)
+        (ROOT / "openvino-native-host.py").write_bytes(hb)
+        cur = Path(__file__).resolve()
+        if cur != (ROOT / "openvino-native-host.py"):
+            try:
+                cur.write_bytes(hb)
+            except Exception:
+                pass
+    stop_runtime()
+    res = start_detached(device, tag)
+    if isinstance(res, dict):
+        res["upgraded"] = True
+    return res
 
 def status_runtime():
     h = probe_health(1.2)
@@ -724,6 +780,8 @@ def handle_msg(msg):
         return start_detached(dev, tag)
     if act == "stop":
         return stop_runtime()
+    if act == "upgrade":
+        return upgrade_runtime(dev, tag, str((msg or {}).get("serverSourceB64") or ""), str((msg or {}).get("hostSourceB64") or ""))
     return {"ok": False, "error": f"Unknown action: {act}"}
 
 def run_stdio():
@@ -777,6 +835,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bootstrap", action="store_true")
     ap.add_argument("--start-detached", action="store_true")
+    ap.add_argument("--restart", action="store_true")
     ap.add_argument("--port", type=int, default=HOST_PORT)
     ap.add_argument("--device", default="NPU")
     ap.add_argument("--model", default="qwen2.5vl:3b")
@@ -790,6 +849,8 @@ def main():
             print(f"[Bootstrap ERROR] {exc}", flush=True)
             sys.exit(1)
     if a.start_detached:
+        if a.restart:
+            stop_runtime()
         r = start_detached(dev, tag)
         print(json.dumps(r, ensure_ascii=False), flush=True)
         sys.exit(0 if r.get("ok") else 1)
@@ -813,12 +874,21 @@ function sanitizeExtensionId(extensionId = '') {
   return /^[a-z0-9]{16,64}$/.test(clean) ? clean : '';
 }
 
+export function getOpenVinoUpgradePayloads() {
+  return {
+    serverSourceB64: uint8ArrayToBase64(new TextEncoder().encode(OPENVINO_SERVER_PY_SOURCE)),
+    hostSourceB64: uint8ArrayToBase64(new TextEncoder().encode(OPENVINO_NATIVE_HOST_PY_SOURCE))
+  };
+}
+
 export async function sendOpenVinoNativeHostCommand({
   runtimeApi,
   action = 'start',
   model = QWEN_DEFAULT_MODEL,
   device = 'NPU',
-  port = 11435
+  port = 11435,
+  serverSourceB64 = '',
+  hostSourceB64 = ''
 } = {}) {
   if (typeof runtimeApi?.sendNativeMessage !== 'function') {
     return {
@@ -829,19 +899,26 @@ export async function sendOpenVinoNativeHostCommand({
     };
   }
   const safeModel = QWEN_MODEL_OPTIONS.some((m) => m.value === model) ? model : QWEN_DEFAULT_MODEL;
-  const safeDevice = String(device || 'NPU').toUpperCase() === 'GPU' ? 'GPU' : 'NPU';
-  const safeAction = ['start', 'stop', 'status', 'ping'].includes(String(action).toLowerCase())
+  const upperDev = String(device || 'NPU').toUpperCase();
+  const safeDevice = upperDev === 'GPU' ? 'GPU' : upperDev === 'CPU' ? 'CPU' : 'NPU';
+  const safeAction = ['start', 'stop', 'status', 'ping', 'upgrade'].includes(String(action).toLowerCase())
     ? String(action).toLowerCase()
     : 'start';
   const safePort = Number(port) === 11435 ? 11435 : 11435;
 
+  const messagePayload = {
+    action: safeAction,
+    model: safeModel,
+    device: safeDevice,
+    port: safePort
+  };
+  if (safeAction === 'upgrade') {
+    if (serverSourceB64) messagePayload.serverSourceB64 = serverSourceB64;
+    if (hostSourceB64) messagePayload.hostSourceB64 = hostSourceB64;
+  }
+
   try {
-    const response = await runtimeApi.sendNativeMessage(OPENVINO_NATIVE_HOST_NAME, {
-      action: safeAction,
-      model: safeModel,
-      device: safeDevice,
-      port: safePort
-    });
+    const response = await runtimeApi.sendNativeMessage(OPENVINO_NATIVE_HOST_NAME, messagePayload);
     if (response && response.ok) {
       return {
         ok: true,
@@ -952,7 +1029,7 @@ export function generateOpenVinoNpuLauncherBat(
       `powershell -NoProfile -ExecutionPolicy Bypass -Command "$obj = @{ name = '${OPENVINO_NATIVE_HOST_NAME}'; description = 'Gemini Nano Computer Use - Local OpenVINO NPU/iGPU Launcher'; path = '%HOST_BAT%'; type = 'stdio'; allowed_origins = @('chrome-extension://${safeExtId}/') } | ConvertTo-Json -Depth 4; [IO.File]::WriteAllText('%HOST_MANIFEST%', $obj, [Text.UTF8Encoding]::new($false))"`,
       `reg add "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${OPENVINO_NATIVE_HOST_NAME}" /ve /t REG_SZ /d "%HOST_MANIFEST%" /f >nul`,
       `echo Starting OpenVINO server in background on http://127.0.0.1:11435 (device=${safeDevice})...`,
-      `"%VENV_DIR%\\Scripts\\python.exe" "%HOST_PY%" --start-detached --port 11435 --device ${safeDevice} --model ${safeModel}`,
+      `"%VENV_DIR%\\Scripts\\python.exe" "%HOST_PY%" --start-detached --restart --port 11435 --device ${safeDevice} --model ${safeModel}`,
       'echo.',
       'echo ============================================================',
       'echo  1-Click Setup & Launch Complete!',
@@ -1002,7 +1079,7 @@ export function generateOpenVinoPowerShellOneLiner(
     cmds.push(
       `$hm="$r\\${OPENVINO_NATIVE_HOST_NAME}.json"; $obj=@{name='${OPENVINO_NATIVE_HOST_NAME}';description='Gemini Nano Computer Use - Local OpenVINO NPU/iGPU Launcher';path=$hb;type='stdio';allowed_origins=@('chrome-extension://${safeExtId}/')}|ConvertTo-Json -Depth 4; [IO.File]::WriteAllText($hm,$obj,[Text.UTF8Encoding]::new($false));`,
       `$rk="HKCU:\\Software\\Google\\Chrome\\NativeMessagingHosts\\${OPENVINO_NATIVE_HOST_NAME}"; New-Item -Path $rk -Force | Out-Null; Set-ItemProperty -Path $rk -Name "(Default)" -Value $hm;`,
-      `& "$v\\Scripts\\python.exe" $hp --start-detached --port 11435 --device ${safeDevice} --model ${safeModel}`
+      `& "$v\\Scripts\\python.exe" $hp --start-detached --restart --port 11435 --device ${safeDevice} --model ${safeModel}`
     );
   } else {
     cmds.push(`& "$v\\Scripts\\python.exe" $sp --port 11435 --device ${safeDevice}`);
@@ -1419,10 +1496,30 @@ export class QwenLocalClient {
         };
       }
       const data = await resp.json();
+      const serverVersion = Number(data?.serverVersion || 1);
       const devices = Array.isArray(data?.devices) ? data.devices : [];
       const hasTargetDevice = devices.some((d) => String(d).toUpperCase().startsWith(targetDevice.toUpperCase()));
       const models = Array.isArray(data?.models) ? data.models : [];
       const modelInstalled = models.some((m) => modelMatchesTag(m?.name || m?.model, this.model));
+
+      if (serverVersion < OPENVINO_MIN_SERVER_VERSION) {
+        return {
+          supported: true,
+          reachable: true,
+          hasTargetDevice,
+          modelInstalled,
+          serverVersion,
+          needsServerUpdate: true,
+          devices,
+          deviceNames: data?.deviceNames || {},
+          status: 'needs_server_update',
+          backend: 'openvino',
+          activeDevice: targetDevice,
+          multimodal: false,
+          model: this.model,
+          message: `OpenVINO ランタイムが旧バージョン (v${serverVersion}) のまま起動しています。「ランタイムを最新版へ更新」を押して更新・再起動してください（GPU/CPU の MAX_PROMPT_LEN エラー修正済み）。`
+        };
+      }
 
       if (!hasTargetDevice) {
         return {
@@ -1430,6 +1527,7 @@ export class QwenLocalClient {
           reachable: true,
           hasTargetDevice: false,
           modelInstalled,
+          serverVersion,
           devices,
           deviceNames: data?.deviceNames || {},
           status: 'device_missing',
@@ -1447,6 +1545,7 @@ export class QwenLocalClient {
           reachable: true,
           hasTargetDevice: true,
           modelInstalled: true,
+          serverVersion,
           devices,
           deviceNames: data?.deviceNames || {},
           status: 'available',
@@ -1463,6 +1562,7 @@ export class QwenLocalClient {
         reachable: true,
         hasTargetDevice: true,
         modelInstalled: false,
+        serverVersion,
         devices,
         deviceNames: data?.deviceNames || {},
         status: 'downloadable',
@@ -1711,7 +1811,8 @@ export class QwenLocalClient {
       status.status === 'needs_ollama' ||
       status.status === 'cors_blocked' ||
       status.status === 'needs_npu_runtime' ||
-      status.status === 'device_missing'
+      status.status === 'device_missing' ||
+      status.status === 'needs_server_update'
     ) {
       throw new Error(status.message);
     }
@@ -1835,7 +1936,11 @@ export class QwenLocalClient {
       if (!resp.ok) {
         const errText = await resp.text().catch(() => '');
         const label = useOpenVino ? `OpenVINO (${activeDevice})` : 'Ollama API';
-        const err = new Error(`${label} エラー (${resp.status}): ${errText || resp.statusText}`);
+        const hint =
+          useOpenVino && errText.includes('MAX_PROMPT_LEN')
+            ? '（※ OpenVINO サーバーが旧バージョンです。設定または上部バナーの「ランタイムを最新版へ更新」で再起動してください）'
+            : '';
+        const err = new Error(`${label} エラー (${resp.status}): ${errText || resp.statusText}${hint}`);
         err.status = resp.status;
         throw err;
       }

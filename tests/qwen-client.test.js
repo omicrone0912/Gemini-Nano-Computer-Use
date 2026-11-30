@@ -24,6 +24,7 @@ import {
   generateOpenVinoPowerShellOneLiner,
   generateQwenPowerShellOneLiner,
   generateQwenWindowsInstallerBat,
+  getOpenVinoUpgradePayloads,
   hasExpectedFileExtension,
   isPendingDownloadDanger,
   resolveAiProvider,
@@ -433,6 +434,7 @@ test('QwenLocalClient routes NPU and dual-GPU iGPU exclusively to OpenVINO runti
         return new Response(
           JSON.stringify({
             ok: true,
+            serverVersion: 2,
             backend: 'openvino_genai',
             devices: ['CPU', 'GPU', 'NPU'],
             models: [{ name: 'qwen2.5vl:3b' }]
@@ -571,7 +573,7 @@ test('1-click OpenVINO setup builders embed Native Messaging host registration a
   assert.match(setupBat.batSource, new RegExp(`chrome-extension://${extId}/`));
   assert.match(setupBat.batSource, /openvino-native-host\.py/);
   assert.match(setupBat.batSource, /openvino-native-host\.bat/);
-  assert.match(setupBat.batSource, /--start-detached --port 11435 --device NPU/);
+  assert.match(setupBat.batSource, /--start-detached --restart --port 11435 --device NPU/);
 
   const setupZip = buildOpenVinoLauncherZipPayload('qwen2.5vl:3b', 'GPU', {
     extensionId: extId,
@@ -836,7 +838,7 @@ test('QwenLocalClient.initialize in CPU mode evicts GPU-cached Ollama model and 
       ovCalls.push({ url, body });
       if (url === `${OPENVINO_DEFAULT_ENDPOINT}/api/tags`) {
         return new Response(
-          JSON.stringify({ ok: true, devices: ['CPU', 'NPU'], models: [{ name: 'qwen2.5vl:3b' }] }),
+          JSON.stringify({ ok: true, serverVersion: 2, devices: ['CPU', 'NPU'], models: [{ name: 'qwen2.5vl:3b' }] }),
           { status: 200 }
         );
       }
@@ -863,4 +865,62 @@ test('QwenLocalClient.initialize in CPU mode evicts GPU-cached Ollama model and 
   assert.equal(chatReq.body.options.device, 'CPU');
   assert.equal(cpuRes.usage.backend, 'openvino');
   assert.equal(cpuRes.usage.activeDevice, 'CPU');
+});
+
+test('OpenVINO v1 server detection returns needs_server_update and upgrade command forwards serverSourceB64/hostSourceB64', async () => {
+  const legacyClient = new QwenLocalClient({
+    model: 'qwen2.5vl:3b',
+    inferenceEngine: INFERENCE_ENGINES.GPU_INTEGRATED,
+    deviceDetection: {
+      devices: {
+        cpu: { available: true },
+        gpu_integrated: { available: true },
+        gpu_pcie: { available: true },
+        npu: { available: true }
+      }
+    },
+    fetchImpl: async (url) => {
+      if (url.endsWith('/api/tags')) {
+        return new Response(
+          JSON.stringify({ ok: true, backend: 'openvino_genai', devices: ['CPU', 'GPU', 'NPU'], models: [{ name: 'qwen2.5vl:3b' }] }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Should not call ${url} on v1 server`);
+    }
+  });
+
+  const avail = await legacyClient.checkAvailability();
+  assert.equal(avail.status, 'needs_server_update');
+  assert.equal(avail.needsServerUpdate, true);
+  assert.equal(avail.serverVersion, 1);
+  await assert.rejects(() => legacyClient.initialize({ useVision: true }), /最新版へ更新/);
+
+  const sent = [];
+  const payloads = getOpenVinoUpgradePayloads();
+  assert.ok(payloads.serverSourceB64.length > 100);
+  assert.ok(payloads.hostSourceB64.length > 100);
+
+  const upg = await sendOpenVinoNativeHostCommand({
+    runtimeApi: {
+      sendNativeMessage: async (hostName, payload) => {
+        sent.push({ hostName, payload });
+        return { ok: true, status: 'starting', upgraded: true, port: 11435 };
+      }
+    },
+    action: 'upgrade',
+    model: 'qwen2.5vl:3b',
+    device: 'GPU',
+    ...payloads
+  });
+  assert.equal(upg.ok, true);
+  assert.equal(sent[0].payload.action, 'upgrade');
+  assert.equal(sent[0].payload.serverSourceB64, payloads.serverSourceB64);
+  assert.equal(sent[0].payload.hostSourceB64, payloads.hostSourceB64);
+
+  const setupBat = buildOpenVinoLauncherBatPayload('qwen2.5vl:3b', 'GPU', {
+    extensionId: 'abcdefghijklmnopabcdefghijklmnop',
+    oneClickSetup: true
+  });
+  assert.match(setupBat.batSource, /--start-detached --restart --port 11435 --device GPU/);
 });

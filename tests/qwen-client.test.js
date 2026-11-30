@@ -923,4 +923,21 @@ test('OpenVINO v1 server detection returns needs_server_update and upgrade comma
     oneClickSetup: true
   });
   assert.match(setupBat.batSource, /--start-detached --restart --port 11435 --device GPU/);
+
+  // Windows cmd.exe enforces an 8191-character limit per command line: every line must stay well below it
+  const batLines = setupBat.batSource.split(/\r\n/);
+  const maxLineLen = Math.max(...batLines.map((l) => l.length));
+  assert.ok(maxLineLen < 1000, `Expected max .bat line length < 1000 chars for cmd.exe safety, got ${maxLineLen}`);
+
+  const extractBlock = (name) => {
+    const m = setupBat.batSource.match(new RegExp(`:::BEGIN_${name}:::([\\s\\S]*?):::END_${name}:::`));
+    assert.ok(m, `Expected ${name} block in generated .bat`);
+    return Buffer.from(m[1].replace(/\s+/g, ''), 'base64').toString('utf8');
+  };
+  const decodedServer = extractBlock('SERVER_PY');
+  const decodedHost = extractBlock('HOST_PY');
+  const decodedBat = extractBlock('HOST_BAT');
+  assert.match(decodedServer, /SERVER_VERSION\s*=\s*2/);
+  assert.match(decodedHost, /def upgrade_runtime/);
+  assert.ok(decodedBat.startsWith('@echo off'));
 });

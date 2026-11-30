@@ -708,7 +708,7 @@ def kill_port_listener(port):
     try:
         r = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, stdin=subprocess.DEVNULL, creationflags=WIN_NO_WINDOW, timeout=5)
         pids = set()
-        pat = re.compile(rf"127\\.0\\.0\\.1:{port}\\b.*\\bLISTENING\\s+(\\d+)\\s*$", re.IGNORECASE)
+        pat = re.compile(rf"(?:127\\.0\\.0\\.1|0\\.0\\.0\\.0|\\[::1?\\]):{port}\\b.*\\bLISTENING\\s+(\\d+)\\s*$", re.IGNORECASE)
         for ln in (r.stdout or "").splitlines():
             m = pat.search(ln.strip())
             if m:
@@ -945,6 +945,14 @@ export async function sendOpenVinoNativeHostCommand({
   }
 }
 
+function wrapBase64Lines(b64 = '', width = 76) {
+  const chunks = [];
+  for (let i = 0; i < b64.length; i += width) {
+    chunks.push(b64.slice(i, i + width));
+  }
+  return chunks.join('\r\n');
+}
+
 export function generateOpenVinoNpuLauncherBat(
   model = QWEN_DEFAULT_MODEL,
   device = 'NPU',
@@ -973,6 +981,7 @@ export function generateOpenVinoNpuLauncherBat(
     `echo  Target Model : ${safeModel}`,
     'echo ============================================================',
     'echo.',
+    'set "BAT_SELF=%~f0"',
     'set "OV_ROOT=%LocalAppData%\\NanoCU-OpenVINO"',
     'set "VENV_DIR=%OV_ROOT%\\venv"',
     'set "SERVER_PY=%OV_ROOT%\\openvino-vlm-server.py"',
@@ -982,7 +991,7 @@ export function generateOpenVinoNpuLauncherBat(
     `set "MODEL_DIR=%OV_ROOT%\\models\\${modelDirName}"`,
     'if not exist "%OV_ROOT%" mkdir "%OV_ROOT%"',
     'echo [1/4] Writing local OpenVINO server & Native Messaging host scripts...',
-    `powershell -NoProfile -ExecutionPolicy Bypass -Command "[IO.File]::WriteAllBytes('%SERVER_PY%', [Convert]::FromBase64String('${serverB64}')); [IO.File]::WriteAllBytes('%HOST_PY%', [Convert]::FromBase64String('${hostPyB64}')); [IO.File]::WriteAllBytes('%HOST_BAT%', [Convert]::FromBase64String('${hostBatB64}'))"`,
+    `powershell -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAllText($env:BAT_SELF,[Text.Encoding]::UTF8);$m=@{SERVER_PY=$env:SERVER_PY;HOST_PY=$env:HOST_PY;HOST_BAT=$env:HOST_BAT};foreach($k in $m.Keys){if($t -match ('(?s):::BEGIN_'+$k+':::(.*?):::END_'+$k+':::')){[IO.File]::WriteAllBytes($m[$k],[Convert]::FromBase64String(($matches[1]-replace '\\s','')))}else{throw ('Missing block '+$k)}}"`,
     'if errorlevel 1 (',
     '  echo [ERROR] Failed to write server script.',
     '  pause',
@@ -1026,25 +1035,45 @@ export function generateOpenVinoNpuLauncherBat(
   if (safeExtId) {
     lines.push(
       'echo [4/4] Registering Chrome Native Messaging Host for 1-click UI launch...',
-      `powershell -NoProfile -ExecutionPolicy Bypass -Command "$obj = @{ name = '${OPENVINO_NATIVE_HOST_NAME}'; description = 'Gemini Nano Computer Use - Local OpenVINO NPU/iGPU Launcher'; path = '%HOST_BAT%'; type = 'stdio'; allowed_origins = @('chrome-extension://${safeExtId}/') } | ConvertTo-Json -Depth 4; [IO.File]::WriteAllText('%HOST_MANIFEST%', $obj, [Text.UTF8Encoding]::new($false))"`,
+      `powershell -NoProfile -ExecutionPolicy Bypass -Command "$obj = @{ name = '${OPENVINO_NATIVE_HOST_NAME}'; description = 'Gemini Nano Computer Use - Local OpenVINO NPU/iGPU Launcher'; path = $env:HOST_BAT; type = 'stdio'; allowed_origins = @('chrome-extension://${safeExtId}/') } | ConvertTo-Json -Depth 4; [IO.File]::WriteAllText($env:HOST_MANIFEST, $obj, [Text.UTF8Encoding]::new($false))"`,
       `reg add "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${OPENVINO_NATIVE_HOST_NAME}" /ve /t REG_SZ /d "%HOST_MANIFEST%" /f >nul`,
       `echo Starting OpenVINO server in background on http://127.0.0.1:11435 (device=${safeDevice})...`,
       `"%VENV_DIR%\\Scripts\\python.exe" "%HOST_PY%" --start-detached --restart --port 11435 --device ${safeDevice} --model ${safeModel}`,
+      'if errorlevel 1 (',
+      '  echo [ERROR] Failed to start OpenVINO server. Check "%OV_ROOT%\\server.log".',
+      '  pause',
+      '  exit /b 1',
+      ')',
       'echo.',
       'echo ============================================================',
-      'echo  1-Click Setup & Launch Complete!',
+      'echo  1-Click Setup ^& Launch Complete!',
       'echo  このウィンドウを閉じてもバックグラウンドで稼働します。',
-      'echo  次回からは Chrome 拡張 UI のボタンだけで起動・停止できます。',
+      'echo  次回からは Chrome 拡張 UI のボタンだけで起動・停止・更新できます。',
       'echo ============================================================',
-      'pause'
+      'pause',
+      'exit /b 0'
     );
   } else {
     lines.push(
       `echo [4/4] Starting OpenVINO server on http://127.0.0.1:11435 (device=${safeDevice})...`,
       `"%VENV_DIR%\\Scripts\\python.exe" "%SERVER_PY%" --port 11435 --device ${safeDevice}`,
-      'pause'
+      'pause',
+      'exit /b 0'
     );
   }
+
+  lines.push(
+    '',
+    ':::BEGIN_SERVER_PY:::',
+    wrapBase64Lines(serverB64),
+    ':::END_SERVER_PY:::',
+    ':::BEGIN_HOST_PY:::',
+    wrapBase64Lines(hostPyB64),
+    ':::END_HOST_PY:::',
+    ':::BEGIN_HOST_BAT:::',
+    wrapBase64Lines(hostBatB64),
+    ':::END_HOST_BAT:::'
+  );
   return lines.join('\r\n') + '\r\n';
 }
 

@@ -251,7 +251,7 @@ def kill_port_listener(port: int):
             timeout=5,
         )
         pids = set()
-        pattern = re.compile(rf"127\.0\.0\.1:{port}\b.*\bLISTENING\s+(\d+)\s*$", re.IGNORECASE)
+        pattern = re.compile(rf"(?:127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):{port}\b.*\bLISTENING\s+(\d+)\s*$", re.IGNORECASE)
         for line in (res.stdout or "").splitlines():
             m = pattern.search(line.strip())
             if m:

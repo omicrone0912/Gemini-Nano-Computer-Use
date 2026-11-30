@@ -954,17 +954,11 @@ async function startBackgroundRun({ tabId = null, startUrl = '', goal, settings 
     useQwenFallback: Boolean(merged.useQwenFallback),
     qwenUsageMode: merged.qwenUsageMode,
     nanoStatus: 'available',
-    inferenceEngine: merged.inferenceEngine
+    inferenceEngine: merged.inferenceEngine,
+    deviceDetection: merged.deviceDetection || null
   });
-  if (providerPlan.blockedByNanoGpuOnly) {
-    return {
-      ok: false,
-      fallbackToForeground: false,
-      error:
-        'Chrome 内蔵 Gemini Nano では CPU / NPU 固定ができません。CPU / NPU で推論するには設定 (⚙) から「Qwen 2.5 VL (ローカル) を使用する」を ON にしてください。'
-    };
-  }
   const resolvedProvider = merged.provider || providerPlan.provider;
+  const resolvedUseQwenFallback = Boolean(merged.useQwenFallback || providerPlan.useQwenFallback);
   let systemHardware = null;
   if (!merged.deviceDetection) {
     const [cpuInfo, memoryInfo] = await Promise.all([
@@ -980,7 +974,7 @@ async function startBackgroundRun({ tabId = null, startUrl = '', goal, settings 
     useVision: merged.useVision,
     systemPrompt: SYSTEM_PROMPT,
     provider: resolvedProvider,
-    useQwenFallback: Boolean(merged.useQwenFallback),
+    useQwenFallback: resolvedUseQwenFallback,
     qwenModel: merged.qwenModel,
     qwenEndpoint: merged.qwenEndpoint,
     inferenceEngine: merged.inferenceEngine,

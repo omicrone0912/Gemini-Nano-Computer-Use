@@ -64,10 +64,33 @@ def list_installed_models():
 
 def resolve_target_device(requested_device: str, available_devices: list) -> str:
     req = (requested_device or "NPU").upper()
-    if req in ("NPU", "GPU", "CPU"):
+    if req == "GPU":
+        core = get_core()
+        candidates = [d for d in available_devices if d.upper().startswith("GPU")]
+        for d in candidates:
+            try:
+                dev_type = str(core.get_property(d, "DEVICE_TYPE")).upper()
+                full_name = str(core.get_property(d, "FULL_DEVICE_NAME")).upper()
+                if "INTEGRATED" in dev_type and not any(
+                    k in full_name for k in ("NVIDIA", "GEFORCE", "RTX", "GTX", "RADEON RX")
+                ):
+                    return d
+            except Exception:
+                pass
+        for d in candidates:
+            try:
+                full_name = str(core.get_property(d, "FULL_DEVICE_NAME")).upper()
+                if not any(k in full_name for k in ("NVIDIA", "GEFORCE", "RTX", "GTX", "RADEON RX")):
+                    return d
+            except Exception:
+                return d
+        raise RuntimeError(
+            f"Integrated GPU is not available in OpenVINO (detected: {available_devices}). "
+            "External PCIe GPUs are intentionally excluded for CPU内蔵GPU mode."
+        )
+    if req in ("NPU", "CPU"):
         if req in available_devices:
             return req
-        # OpenVINO exposes multi-GPU as GPU.0 / GPU.1
         for d in available_devices:
             if d.upper().startswith(req):
                 return d
@@ -92,14 +115,17 @@ def get_or_load_pipeline(model_tag: str, target_device: str):
         import openvino_genai as ov_genai
 
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        config = {
-            "CACHE_DIR": str(CACHE_DIR),
-            "MAX_PROMPT_LEN": 4096,
-            "MIN_RESPONSE_LEN": 256,
-        }
+        config = {"CACHE_DIR": str(CACHE_DIR)}
+        if target_device.upper().startswith("NPU"):
+            config["DEVICE_PROPERTIES"] = {
+                "NPU": {
+                    "MAX_PROMPT_LEN": 4096,
+                    "MIN_RESPONSE_LEN": 256,
+                }
+            }
         try:
             pipe = ov_genai.VLMPipeline(str(mdir), target_device, **config)
-        except TypeError:
+        except Exception:
             pipe = ov_genai.VLMPipeline(str(mdir), target_device)
 
         _pipelines[cache_key] = pipe

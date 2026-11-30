@@ -84,6 +84,8 @@ test('detectInferenceDevices detects integrated GPU and NPU on dual-GPU Intel Co
 
   const detection = await detectInferenceDevices(mockEnv);
   assert.equal(detection.recommendedEngine, INFERENCE_ENGINES.GPU_PCIE);
+  assert.equal(detection.chromeActiveGpu.kind, 'gpu_pcie');
+  assert.match(detection.chromeActiveGpu.name, /RTX 5070/);
   assert.equal(detection.devices.cpu.available, true);
   assert.equal(detection.devices.cpu.cores, 20);
   assert.equal(detection.devices.cpu.memoryGb, 32);
@@ -174,6 +176,7 @@ test('detectInferenceDevices falls back to WebGL for integrated GPU and detects 
   const igpuOnly = await detectInferenceDevices(glMockEnv);
   assert.equal(lostContextCalled, true);
   assert.equal(igpuOnly.recommendedEngine, INFERENCE_ENGINES.GPU_INTEGRATED);
+  assert.equal(igpuOnly.chromeActiveGpu.kind, 'gpu_integrated');
   assert.equal(igpuOnly.devices.gpu_integrated.available, true);
   assert.equal(igpuOnly.devices.gpu_pcie.available, false);
   assert.equal(igpuOnly.devices.npu.available, false);
@@ -277,4 +280,13 @@ test('resolveInferenceExecution maps selected engines to Ollama options and miss
   assert.equal(dualGpuIgpu.openvinoDevice, 'GPU');
   assert.equal(dualGpuIgpu.requiresOpenVino, true);
   assert.equal(dualGpuIgpu.ollamaOptions.num_gpu, 0);
+
+  const unknownDetectionIgpu = resolveInferenceExecution({
+    requestedEngine: INFERENCE_ENGINES.GPU_INTEGRATED,
+    detection: null
+  });
+  assert.equal(unknownDetectionIgpu.backend, 'openvino');
+  assert.equal(unknownDetectionIgpu.openvinoDevice, 'GPU');
+  assert.equal(unknownDetectionIgpu.requiresOpenVino, true);
+  assert.equal(unknownDetectionIgpu.ollamaOptions.num_gpu, 0);
 });

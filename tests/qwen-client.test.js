@@ -643,35 +643,61 @@ test('resolveDeterminingDownloadSuggestion preserves .bat/.zip filenames and has
   assert.equal(hasExpectedFileExtension('C:\\Users\\user\\Downloads\\download', 'install-qwen25vl.bat'), false);
 });
 
-test('resolveAiProvider enforces local CPU/NPU/iGPU routing when Qwen is enabled and allows integrated GPU with Nano when Qwen is off', () => {
+test('resolveAiProvider enforces local CPU/NPU/iGPU routing safely without leaking to PCIe GPU Nano', () => {
+  const dualGpuDetection = {
+    chromeActiveGpu: { kind: 'gpu_pcie', name: 'NVIDIA GeForce RTX 5070' },
+    devices: {
+      cpu: { available: true },
+      gpu_integrated: { available: true, name: 'Intel(R) Graphics' },
+      gpu_pcie: { available: true, name: 'NVIDIA GeForce RTX 5070' },
+      npu: { available: true }
+    }
+  };
+  const igpuOnlyDetection = {
+    chromeActiveGpu: { kind: 'gpu_integrated', name: 'Intel(R) Iris(R) Xe Graphics' },
+    devices: {
+      cpu: { available: true },
+      gpu_integrated: { available: true, name: 'Intel(R) Iris(R) Xe Graphics' },
+      gpu_pcie: { available: false, name: '' },
+      npu: { available: false }
+    }
+  };
+
   for (const engine of [INFERENCE_ENGINES.CPU, INFERENCE_ENGINES.NPU, INFERENCE_ENGINES.GPU_INTEGRATED]) {
     const forced = resolveAiProvider({
       useQwenFallback: true,
       qwenUsageMode: QWEN_USAGE_MODES.FALLBACK,
       nanoStatus: 'available',
-      inferenceEngine: engine
+      inferenceEngine: engine,
+      deviceDetection: dualGpuDetection
     });
     assert.equal(forced.provider, 'qwen_local');
     assert.equal(forced.useQwenNow, true);
     assert.equal(forced.forcedByInferenceEngine, true);
   }
 
-  for (const engine of [INFERENCE_ENGINES.CPU, INFERENCE_ENGINES.NPU]) {
-    const blocked = resolveAiProvider({
+  // Even when Qwen toggle is OFF, CPU / NPU / dual-GPU iGPU auto-route to local runtime so Nano never runs on RTX PCIe GPU
+  for (const engine of [INFERENCE_ENGINES.CPU, INFERENCE_ENGINES.NPU, INFERENCE_ENGINES.GPU_INTEGRATED]) {
+    const overridden = resolveAiProvider({
       useQwenFallback: false,
       qwenUsageMode: QWEN_USAGE_MODES.FALLBACK,
       nanoStatus: 'available',
-      inferenceEngine: engine
+      inferenceEngine: engine,
+      deviceDetection: dualGpuDetection
     });
-    assert.equal(blocked.provider, 'nano');
-    assert.equal(blocked.blockedByNanoGpuOnly, true);
+    assert.equal(overridden.provider, 'qwen_local');
+    assert.equal(overridden.useQwenNow, true);
+    assert.equal(overridden.useQwenFallback, true);
+    assert.equal(overridden.forcedByInferenceEngine, true);
   }
 
+  // When Chrome itself runs on CPU-integrated GPU and Qwen is OFF, allow Gemini Nano directly
   const igpuNano = resolveAiProvider({
     useQwenFallback: false,
     qwenUsageMode: QWEN_USAGE_MODES.FALLBACK,
     nanoStatus: 'available',
-    inferenceEngine: INFERENCE_ENGINES.GPU_INTEGRATED
+    inferenceEngine: INFERENCE_ENGINES.GPU_INTEGRATED,
+    deviceDetection: igpuOnlyDetection
   });
   assert.deepEqual(igpuNano, {
     provider: 'nano',

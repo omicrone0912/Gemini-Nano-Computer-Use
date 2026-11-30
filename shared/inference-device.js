@@ -131,7 +131,7 @@ function buildGpuDisplayName(info = {}) {
 
 async function readWebGpuAdapterEntry(gpuApi, powerPreference) {
   try {
-    const adapter = await gpuApi.requestAdapter({ powerPreference });
+    const adapter = await gpuApi.requestAdapter(powerPreference ? { powerPreference } : {});
     if (!adapter) return null;
     let info = adapter.info || null;
     if (!info && typeof adapter.requestAdapterInfo === 'function') {
@@ -279,11 +279,16 @@ export async function detectInferenceDevices(
     }
   };
 
+  let chromeActiveGpu = { kind: 'unknown', name: '' };
+  let webgpuDefault = null;
+
   if (typeof nav?.gpu?.requestAdapter === 'function') {
-    const [lowPower, highPerf] = await Promise.all([
+    const [lowPower, highPerf, defaultAdapter] = await Promise.all([
       readWebGpuAdapterEntry(nav.gpu, 'low-power'),
-      readWebGpuAdapterEntry(nav.gpu, 'high-performance')
+      readWebGpuAdapterEntry(nav.gpu, 'high-performance'),
+      readWebGpuAdapterEntry(nav.gpu, undefined)
     ]);
+    webgpuDefault = defaultAdapter;
 
     const applyEntry = (entry, fallbackSlot = null) => {
       if (!entry || entry.kind === 'software') return;
@@ -309,9 +314,20 @@ export async function detectInferenceDevices(
       const fallbackSlot = only.powerPreference === 'low-power' ? 'gpu_integrated' : 'gpu_pcie';
       applyEntry(only, fallbackSlot);
     }
+    if (defaultAdapter && defaultAdapter.kind !== 'software') {
+      chromeActiveGpu = { kind: defaultAdapter.kind, name: defaultAdapter.name || '' };
+    } else if (lowPower && highPerf && lowPower.kind === highPerf.kind && lowPower.kind !== 'software') {
+      chromeActiveGpu = { kind: lowPower.kind, name: lowPower.name || '' };
+    } else if (nonSoftEntries.length === 1 && !env?.document?.createElement) {
+      chromeActiveGpu = { kind: nonSoftEntries[0].kind, name: nonSoftEntries[0].name || '' };
+    }
   }
 
   if (typeof env?.document?.createElement === 'function') {
+    const defaultGl = readSingleWebGlRendererInfo(env.document, undefined);
+    if (defaultGl && defaultGl.kind !== 'software' && defaultGl.kind !== 'unknown') {
+      chromeActiveGpu = { kind: defaultGl.kind, name: defaultGl.name || '' };
+    }
     const glEntries = readWebGlRendererEntries(env.document);
     for (const glInfo of glEntries) {
       if (!glInfo || glInfo.kind === 'software') continue;
@@ -333,7 +349,20 @@ export async function detectInferenceDevices(
         } else if (!devices[slot].name && glInfo.name) {
           devices[slot].name = glInfo.name;
         }
+        if (chromeActiveGpu.kind === 'unknown') {
+          chromeActiveGpu = { kind: slot, name: glInfo.name || '' };
+        }
       }
+    }
+  }
+
+  if (chromeActiveGpu.kind === 'unknown') {
+    if (webgpuDefault?.kind && webgpuDefault.kind !== 'software') {
+      chromeActiveGpu = { kind: webgpuDefault.kind, name: webgpuDefault.name || '' };
+    } else if (devices.gpu_pcie.available) {
+      chromeActiveGpu = { kind: 'gpu_pcie', name: devices.gpu_pcie.name || '' };
+    } else if (devices.gpu_integrated.available) {
+      chromeActiveGpu = { kind: 'gpu_integrated', name: devices.gpu_integrated.name || '' };
     }
   }
 
@@ -397,6 +426,7 @@ export async function detectInferenceDevices(
   return {
     detectedAt: Date.now(),
     recommendedEngine,
+    chromeActiveGpu,
     devices
   };
 }
@@ -447,8 +477,11 @@ export function resolveInferenceExecution({
             ? 'ブラウザから PCIe GPU が未検出です。Ollama 側で認識できない場合は CPU または内蔵 GPU にフォールバックします。'
             : ''
       };
-    case INFERENCE_ENGINES.GPU_INTEGRATED:
-      if (hasDiscreteGpu) {
+    case INFERENCE_ENGINES.GPU_INTEGRATED: {
+      const confirmedNoDiscreteGpu = Boolean(
+        detection && detection.devices?.gpu_pcie?.available === false
+      );
+      if (!confirmedNoDiscreteGpu) {
         return {
           requestedEngine: requested,
           effectiveEngine,
@@ -456,7 +489,9 @@ export function resolveInferenceExecution({
           openvinoDevice: 'GPU',
           requiresOpenVino: true,
           ollamaOptions: { num_gpu: 0, num_thread: cpuThreads },
-          note: '外部 GPU (PCIe) との併用環境で CPU内蔵 GPU を明示的に使うため、OpenVINO ローカルランタイム (127.0.0.1:11435 / device=GPU) を使用します。',
+          note: hasDiscreteGpu
+            ? '外部 GPU (PCIe) との併用環境で CPU内蔵 GPU を明示的に使うため、OpenVINO ローカルランタイム (127.0.0.1:11435 / device=GPU) を使用します（外部 GPU は使用しません）。'
+            : 'CPU内蔵 GPU 専用ランタイム (OpenVINO / 127.0.0.1:11435 / device=GPU) を使用します（外部 GPU は使用しません）。',
           warning:
             detection && !detection.devices?.gpu_integrated?.available
               ? 'CPU内蔵 GPU が未検出のため、OpenVINO ランタイムで実行できない場合があります。'
@@ -476,6 +511,7 @@ export function resolveInferenceExecution({
             ? 'ブラウザから CPU内蔵 GPU が未検出です。対応バックエンドが見つからない場合は CPU で実行されます。'
             : ''
       };
+    }
     case INFERENCE_ENGINES.NPU:
       return {
         requestedEngine: requested,

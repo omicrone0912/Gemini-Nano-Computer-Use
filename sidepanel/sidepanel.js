@@ -265,6 +265,16 @@ function updateExecutionModeWarning() {
   );
 }
 
+function getActiveProviderPlan(nanoStatus = availabilityState?.status) {
+  return resolveAiProvider({
+    useQwenFallback: Boolean(els.useQwenFallbackCheckbox?.checked),
+    qwenUsageMode: els.qwenModeSelect?.value || QWEN_USAGE_MODES.FALLBACK,
+    nanoStatus: nanoStatus || 'unavailable',
+    inferenceEngine: els.inferenceEngineSelect?.value || INFERENCE_ENGINES.AUTO,
+    deviceDetection: detectedHardware
+  });
+}
+
 function updateInferenceEngineNote() {
   if (!els.inferenceEngineNote || !els.inferenceEngineWarning) return;
   const requestedEngine = els.inferenceEngineSelect?.value || INFERENCE_ENGINES.AUTO;
@@ -273,29 +283,41 @@ function updateInferenceEngineNote() {
     detection: detectedHardware
   });
   const qwenEnabled = Boolean(els.useQwenFallbackCheckbox?.checked);
-  const hasDiscreteGpu = Boolean(detectedHardware?.devices?.gpu_pcie?.available);
+  const providerPlan = resolveAiProvider({
+    useQwenFallback: qwenEnabled,
+    qwenUsageMode: els.qwenModeSelect?.value || QWEN_USAGE_MODES.FALLBACK,
+    nanoStatus: availabilityState?.status || 'unavailable',
+    inferenceEngine: requestedEngine,
+    deviceDetection: detectedHardware
+  });
 
-  if (!qwenEnabled && requestedEngine === INFERENCE_ENGINES.GPU_INTEGRATED) {
-    els.inferenceEngineNote.textContent = hasDiscreteGpu
-      ? 'Chrome 内蔵 Gemini Nano で実行します（併用PCで内蔵GPUへ固定したい場合は Windows のグラフィックス設定で Chrome を「省電力」にするか、Qwen 2.5 VL を ON にしてください）。'
-      : 'CPU内蔵 GPU で Chrome 内蔵 Gemini Nano を実行します。';
-    els.inferenceEngineWarning.textContent = hasDiscreteGpu
-      ? '※ 外付け GPU との併用環境では Chrome 側の既定GPU が使われる場合があります（実行自体はそのまま可能です）。'
-      : resolved.warning || '';
-    els.inferenceEngineWarning.classList.toggle('hidden', !els.inferenceEngineWarning.textContent);
-    return;
+  if (requestedEngine === INFERENCE_ENGINES.GPU_INTEGRATED) {
+    if (providerPlan.forcedByInferenceEngine && !qwenEnabled) {
+      const chromeGpuName = detectedHardware?.chromeActiveGpu?.name || 'PCIe GPU';
+      els.inferenceEngineNote.textContent = `Chrome 本体が外部 GPU (${chromeGpuName}) で動作中のため、PCIe GPU を使わないよう OpenVINO CPU内蔵 GPU (127.0.0.1:11435 / device=GPU) に自動切り替えして推論します。`;
+      els.inferenceEngineWarning.textContent =
+        '※ Chrome 内蔵 Gemini Nano のみを使いたい場合は、Windows の「グラフィックス設定」で chrome.exe を「省電力（CPU内蔵GPU）」へ変更してから再検出してください。';
+      els.inferenceEngineWarning.classList.remove('hidden');
+      return;
+    }
+    if (!qwenEnabled) {
+      const igpuName =
+        detectedHardware?.chromeActiveGpu?.name ||
+        detectedHardware?.devices?.gpu_integrated?.name ||
+        'CPU内蔵 GPU';
+      els.inferenceEngineNote.textContent = `CPU内蔵 GPU (${igpuName}) で Chrome 内蔵 Gemini Nano を実行します。`;
+      els.inferenceEngineWarning.textContent = resolved.warning || '';
+      els.inferenceEngineWarning.classList.toggle('hidden', !resolved.warning);
+      return;
+    }
   }
 
-  els.inferenceEngineNote.textContent = `${resolved.note}（Chrome 内蔵 Gemini Nano は常に GPU 実行のため、CPU/NPU を選んだ場合は Qwen 2.5 VL を使用します）`;
-  const needsLocalQwen =
-    requestedEngine === INFERENCE_ENGINES.CPU ||
-    requestedEngine === INFERENCE_ENGINES.NPU;
-  const warnText =
-    !qwenEnabled && needsLocalQwen
-      ? '※ CPU / NPU での推論を有効にするには、下の「Qwen 2.5 VL (ローカル) を使用する」を ON にしてください（OFF のままでは Gemini Nano の GPU 推論しか使えないため実行を停止します）。'
-      : resolved.warning || '';
-  els.inferenceEngineWarning.textContent = warnText;
-  els.inferenceEngineWarning.classList.toggle('hidden', !warnText);
+  els.inferenceEngineNote.textContent =
+    providerPlan.forcedByInferenceEngine && !qwenEnabled
+      ? `${resolved.note}（Gemini Nano はデバイス指定不可のため、自動でローカル Qwen 2.5 VL / OpenVINO を使用します）`
+      : `${resolved.note}（Chrome 内蔵 Gemini Nano は Chrome 側の既定GPU で自動実行されます）`;
+  els.inferenceEngineWarning.textContent = resolved.warning || '';
+  els.inferenceEngineWarning.classList.toggle('hidden', !resolved.warning);
 }
 
 function renderDetectedDevices(detection) {
@@ -716,7 +738,10 @@ function startQwenPoll({
   stopQwenPoll();
   qwenPollStartedAt = Date.now();
   qwenPollTimer = setInterval(async () => {
-    if (!els.useQwenFallbackCheckbox.checked || Date.now() - qwenPollStartedAt > maxMs) {
+    const stillActive = Boolean(
+      els.useQwenFallbackCheckbox.checked || getActiveProviderPlan().forcedByInferenceEngine
+    );
+    if (!stillActive || Date.now() - qwenPollStartedAt > maxMs) {
       stopQwenPoll();
       return;
     }
@@ -839,7 +864,10 @@ async function stopOpenVinoOneClick() {
 }
 
 async function refreshQwenAvailability() {
-  const enabled = Boolean(els.useQwenFallbackCheckbox.checked);
+  const providerPlan = getActiveProviderPlan();
+  const enabled = Boolean(
+    els.useQwenFallbackCheckbox.checked || providerPlan.forcedByInferenceEngine
+  );
   els.qwenPanel.classList.toggle('hidden', !enabled);
   if (!enabled) {
     qwenAvailability = null;
@@ -928,28 +956,17 @@ async function refreshAvailability() {
   const { status, multimodal, message } = availabilityState;
   const qwenEnabled = Boolean(els.useQwenFallbackCheckbox.checked);
   const selectedEngine = els.inferenceEngineSelect?.value || INFERENCE_ENGINES.AUTO;
-  const providerPlan = resolveAiProvider({
-    useQwenFallback: qwenEnabled,
-    qwenUsageMode: els.qwenModeSelect.value,
-    nanoStatus: status,
-    inferenceEngine: selectedEngine
-  });
+  const providerPlan = getActiveProviderPlan(status);
+  const qwenActive = Boolean(qwenEnabled || providerPlan.forcedByInferenceEngine);
   const qwenAlways = qwenEnabled && els.qwenModeSelect.value === QWEN_USAGE_MODES.ALWAYS;
   const qwenForced = Boolean(qwenAlways || providerPlan.forcedByInferenceEngine);
-  const qwenReady = Boolean(qwenEnabled && qwenRes?.status === 'available');
+  const qwenReady = Boolean(qwenActive && qwenRes?.status === 'available');
   const needsOpenVinoLaunch = Boolean(
-    qwenEnabled &&
+    qwenActive &&
       (qwenRes?.status === 'needs_npu_runtime' || qwenRes?.status === 'device_missing')
   );
 
-  if (providerPlan.blockedByNanoGpuOnly) {
-    els.statusDot.className = 'status-dot error';
-    els.statusText.textContent = `${
-      INFERENCE_ENGINE_LABELS[selectedEngine] || selectedEngine
-    } が選択されています。Chrome 内蔵 Gemini Nano では CPU / NPU 固定ができないため、設定 (⚙) から Qwen 2.5 VL (ローカル) を ON にしてください。`;
-    els.openSettingsFromStatusBtn.classList.remove('hidden');
-    els.setupGuide.classList.add('hidden');
-  } else if (qwenForced && qwenReady) {
+  if (qwenForced && qwenReady) {
     els.statusDot.classList.add('ok');
     const devSuffix =
       qwenRes?.backend === 'openvino'
@@ -1633,20 +1650,13 @@ async function startRun({ startUrl = '' } = {}) {
     useQwenFallback: baseSettings.useQwenFallback,
     qwenUsageMode: baseSettings.qwenUsageMode,
     nanoStatus: availabilityState?.status,
-    inferenceEngine: baseSettings.inferenceEngine
+    inferenceEngine: baseSettings.inferenceEngine,
+    deviceDetection: detectedHardware
   });
-  if (resolvedProvider.blockedByNanoGpuOnly) {
-    els.resultBanner.className = 'result-banner error';
-    els.resultBanner.textContent = `推論エンジンに「${
-      INFERENCE_ENGINE_LABELS[baseSettings.inferenceEngine] || baseSettings.inferenceEngine
-    }」が選択されていますが、Chrome 内蔵 Gemini Nano では CPU / NPU 固定ができません。設定 (⚙) から「Qwen 2.5 VL (ローカル) を使用する」を ON にしてください。`;
-    els.resultBanner.classList.remove('hidden');
-    openSettingsModal();
-    return;
-  }
   const useQwenNow = resolvedProvider.useQwenNow;
   const settings = {
     ...baseSettings,
+    useQwenFallback: Boolean(baseSettings.useQwenFallback || resolvedProvider.useQwenFallback),
     provider: resolvedProvider.provider,
     deviceDetection: detectedHardware
   };
@@ -1830,7 +1840,10 @@ els.inferenceEngineSelect.addEventListener('change', async () => {
   await saveSettings();
   await refreshAvailability();
 });
-els.redetectDeviceBtn.addEventListener('click', refreshDetectedHardware);
+els.redetectDeviceBtn.addEventListener('click', async () => {
+  await refreshDetectedHardware();
+  await refreshAvailability();
+});
 els.useVisionCheckbox.addEventListener('change', saveSettings);
 els.allowBackgroundCheckbox.addEventListener('change', saveSettings);
 els.allowMultiTabCheckbox.addEventListener('change', saveSettings);

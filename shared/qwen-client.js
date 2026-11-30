@@ -28,44 +28,73 @@ export function resolveAiProvider({
   useQwenFallback = false,
   qwenUsageMode = QWEN_USAGE_MODES.FALLBACK,
   nanoStatus = 'unavailable',
-  inferenceEngine = INFERENCE_ENGINES.AUTO
+  inferenceEngine = INFERENCE_ENGINES.AUTO,
+  deviceDetection = null
 } = {}) {
-  const blockedWithoutQwen =
-    inferenceEngine === INFERENCE_ENGINES.CPU ||
-    inferenceEngine === INFERENCE_ENGINES.NPU;
-  const preferLocalDeviceWhenQwenEnabled =
-    blockedWithoutQwen || inferenceEngine === INFERENCE_ENGINES.GPU_INTEGRATED;
-
-  if (!useQwenFallback) {
-    const base = {
-      provider: 'nano',
-      useQwenNow: false,
-      useQwenFallback: false,
-      mode: 'disabled'
-    };
-    if (blockedWithoutQwen) {
-      return { ...base, blockedByNanoGpuOnly: true };
-    }
-    return base;
-  }
-
   const mode =
     qwenUsageMode === QWEN_USAGE_MODES.ALWAYS ? QWEN_USAGE_MODES.ALWAYS : QWEN_USAGE_MODES.FALLBACK;
-  if (mode === QWEN_USAGE_MODES.ALWAYS) {
-    return {
-      provider: 'qwen_local',
-      useQwenNow: true,
-      useQwenFallback: true,
-      mode
-    };
-  }
-  if (preferLocalDeviceWhenQwenEnabled) {
+  const isCpuOrNpu =
+    inferenceEngine === INFERENCE_ENGINES.CPU ||
+    inferenceEngine === INFERENCE_ENGINES.NPU;
+  const isIgpu = inferenceEngine === INFERENCE_ENGINES.GPU_INTEGRATED;
+
+  if (isIgpu) {
+    const chromeRunsOnIgpu = Boolean(
+      deviceDetection &&
+        (deviceDetection.chromeActiveGpu?.kind === 'gpu_integrated' ||
+          deviceDetection.devices?.gpu_pcie?.available === false)
+    );
+    if (!chromeRunsOnIgpu) {
+      return {
+        provider: 'qwen_local',
+        useQwenNow: true,
+        useQwenFallback: true,
+        mode: useQwenFallback ? mode : 'engine_override',
+        forcedByInferenceEngine: true
+      };
+    }
+    if (!useQwenFallback) {
+      return {
+        provider: 'nano',
+        useQwenNow: false,
+        useQwenFallback: false,
+        mode: 'disabled'
+      };
+    }
     return {
       provider: 'qwen_local',
       useQwenNow: true,
       useQwenFallback: true,
       mode,
       forcedByInferenceEngine: true
+    };
+  }
+
+  if (isCpuOrNpu) {
+    return {
+      provider: 'qwen_local',
+      useQwenNow: true,
+      useQwenFallback: true,
+      mode: useQwenFallback ? mode : 'engine_override',
+      forcedByInferenceEngine: true
+    };
+  }
+
+  if (!useQwenFallback) {
+    return {
+      provider: 'nano',
+      useQwenNow: false,
+      useQwenFallback: false,
+      mode: 'disabled'
+    };
+  }
+
+  if (mode === QWEN_USAGE_MODES.ALWAYS) {
+    return {
+      provider: 'qwen_local',
+      useQwenNow: true,
+      useQwenFallback: true,
+      mode
     };
   }
   const useQwenNow = nanoStatus !== 'available';
@@ -372,7 +401,26 @@ def installed_models():
 
 def resolve_dev(req, avail):
     r = (req or "NPU").upper()
-    if r in ("NPU", "GPU", "CPU"):
+    if r == "GPU":
+        c = get_core()
+        cands = [d for d in avail if d.upper().startswith("GPU")]
+        for d in cands:
+            try:
+                dt = str(c.get_property(d, "DEVICE_TYPE")).upper()
+                fn = str(c.get_property(d, "FULL_DEVICE_NAME")).upper()
+                if "INTEGRATED" in dt and not any(x in fn for x in ("NVIDIA", "GEFORCE", "RTX", "GTX", "RADEON RX")):
+                    return d
+            except Exception:
+                pass
+        for d in cands:
+            try:
+                fn = str(c.get_property(d, "FULL_DEVICE_NAME")).upper()
+                if not any(x in fn for x in ("NVIDIA", "GEFORCE", "RTX", "GTX", "RADEON RX")):
+                    return d
+            except Exception:
+                return d
+        raise RuntimeError(f"Integrated GPU not available in OpenVINO (detected: {avail}). External PCIe GPUs are excluded.")
+    if r in ("NPU", "CPU"):
         if r in avail:
             return r
         for d in avail:
@@ -389,9 +437,12 @@ def get_pipe(tag, dev):
             return _pipes[(tag, dev)]
         import openvino_genai as ov_genai
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cfg = {"CACHE_DIR": str(CACHE_DIR)}
+        if dev.upper().startswith("NPU"):
+            cfg["DEVICE_PROPERTIES"] = {"NPU": {"MAX_PROMPT_LEN": 4096, "MIN_RESPONSE_LEN": 256}}
         try:
-            p = ov_genai.VLMPipeline(str(d), dev, CACHE_DIR=str(CACHE_DIR), MAX_PROMPT_LEN=4096, MIN_RESPONSE_LEN=256)
-        except TypeError:
+            p = ov_genai.VLMPipeline(str(d), dev, **cfg)
+        except Exception:
             p = ov_genai.VLMPipeline(str(d), dev)
         _pipes[(tag, dev)] = p
         return p

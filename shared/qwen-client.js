@@ -6,7 +6,7 @@ import {
 } from './inference-device.js';
 import { buildZipBytes } from './office-parser.js';
 import { uint8ArrayToBase64 } from './pdf-parser.js';
-import { SYSTEM_PROMPT } from './prompt-builder.js';
+import { ACTION_OUTPUT_INSTRUCTION, SYSTEM_PROMPT } from './prompt-builder.js';
 
 export { OPENVINO_DEFAULT_ENDPOINT };
 export const QWEN_DEFAULT_ENDPOINT = 'http://127.0.0.1:11434';
@@ -1919,7 +1919,7 @@ export class QwenLocalClient {
       activeDevice = 'CPU';
     }
 
-    const buildBody = ({ includeMain, includeRefs, format }) => {
+    const buildBody = ({ includeMain, includeRefs, format, retry }) => {
       const images = [];
       let content = promptText;
       if (includeMain && mainImgBase64) {
@@ -1930,6 +1930,21 @@ export class QwenLocalClient {
           .map((r) => `・画像#${images.push(r.base64)}: 手順書画像「${r.name}」${r.stepHint ? ` (${r.stepHint})` : ''}`)
           .join('\n');
         content = `${content}\n\n【添付画像対応表】\n${includeMain && mainImgBase64 ? '・画像#1: 現在のブラウザ画面スクリーンショット\n' : ''}${notes}`;
+      }
+      if (retry) {
+        const correction = `【出力形式の再指定】\n${ACTION_OUTPUT_INSTRUCTION}`;
+        if (useOpenVino) {
+          content = [
+            correction,
+            '表示情報を報告して完了する場合の書式例 {"thought":"情報を確認した","action":"done","message":"ページのタイトルは見本ページです。"}',
+            '指定されたボタンを押す場合の書式例 {"thought":"指定ボタンを選択","action":"click","elementId":123}',
+            '以下の観察結果と目標に基づいて、実際のアクションと値を決めてください。',
+            '',
+            content
+          ].join('\n');
+        } else {
+          content = `${content}\n\n${correction}`;
+        }
       }
 
       const userMsg = { role: 'user', content };
@@ -1944,7 +1959,7 @@ export class QwenLocalClient {
       return {
         model: this.model,
         stream: false,
-        format,
+        format: useOpenVino ? undefined : format,
         options,
         messages: [
           { role: 'system', content: this.systemPrompt },
@@ -1956,6 +1971,8 @@ export class QwenLocalClient {
     const targetEndpoint = useOpenVino ? this.openvinoEndpoint : this.endpoint;
 
     const callChat = async (body) => {
+      signal?.throwIfAborted();
+      controller.signal.throwIfAborted();
       const resp = await this.fetch(`${targetEndpoint}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1974,76 +1991,61 @@ export class QwenLocalClient {
         throw err;
       }
       const data = await resp.json();
+      controller.signal.throwIfAborted();
       return String(data?.message?.content || data?.response || '');
     };
 
     try {
-      let rawText;
-      let usedConstraint = true;
-      let usedVision = Boolean(mainImgBase64 || refImgList.length > 0);
-
-      try {
-        rawText = await callChat(
-          buildBody({
-            includeMain: Boolean(mainImgBase64),
-            includeRefs: refImgList.length > 0,
-            format: ACTION_RESPONSE_SCHEMA
-          })
-        );
-      } catch (err) {
-        if (err?.name === 'AbortError' || signal?.aborted) throw err;
-        // Fallback 1: plain `format: "json"` instead of full JSON schema object
-        try {
-          usedConstraint = false;
-          rawText = await callChat(
-            buildBody({
-              includeMain: Boolean(mainImgBase64),
-              includeRefs: refImgList.length > 0,
-              format: 'json'
-            })
-          );
-        } catch (err2) {
-          if (err2?.name === 'AbortError' || signal?.aborted) throw err2;
-          // Fallback 2: drop reference images, keep main screenshot
-          if (mainImgBase64 && refImgList.length > 0) {
-            try {
-              rawText = await callChat(
-                buildBody({ includeMain: true, includeRefs: false, format: 'json' })
-              );
-              usedVision = true;
-            } catch (err3) {
-              if (err3?.name === 'AbortError' || signal?.aborted) throw err3;
-              usedVision = false;
-              rawText = await callChat(
-                buildBody({ includeMain: false, includeRefs: false, format: 'json' })
-              );
-            }
-          } else if (usedVision) {
-            usedVision = false;
-            rawText = await callChat(
-              buildBody({ includeMain: false, includeRefs: false, format: 'json' })
-            );
-          } else {
-            throw err2;
-          }
-        }
+      const includeMain = Boolean(mainImgBase64);
+      const includeRefs = refImgList.length > 0;
+      const attempts = [
+        { includeMain, includeRefs, format: ACTION_RESPONSE_SCHEMA },
+        { includeMain, includeRefs, format: 'json', retry: true }
+      ];
+      if (includeMain && includeRefs) {
+        attempts.push({ includeMain: true, includeRefs: false, format: 'json', retry: true });
+      }
+      if (includeMain || includeRefs) {
+        attempts.push({ includeMain: false, includeRefs: false, format: 'json', retry: true });
       }
 
-      const action = parseActionResponse(rawText);
-      return {
-        action,
-        rawText,
-        usage: {
-          inputUsage: null,
-          inputQuota: null,
-          usedConstraint,
-          usedVision,
-          provider: 'qwen2.5-vl',
-          backend: useOpenVino ? 'openvino' : 'ollama',
-          activeDevice: useOpenVino ? activeDevice : null,
-          inferenceEngine: resolvedInference.effectiveEngine
+      let lastError;
+      for (const attempt of attempts) {
+        let rawText;
+        try {
+          rawText = await callChat(buildBody(attempt));
+        } catch (error) {
+          if (error?.name === 'AbortError' || signal?.aborted || controller.signal.aborted) throw error;
+          lastError = error;
+          continue;
         }
-      };
+
+        let action;
+        try {
+          action = parseActionResponse(rawText);
+        } catch (error) {
+          // Invalid output gets a format correction with the same visual context.
+          if (attempt.retry) throw error;
+          lastError = error;
+          continue;
+        }
+
+        return {
+          action,
+          rawText,
+          usage: {
+            inputUsage: null,
+            inputQuota: null,
+            usedConstraint: !useOpenVino && attempt.format === ACTION_RESPONSE_SCHEMA,
+            usedVision: attempt.includeMain || attempt.includeRefs,
+            provider: 'qwen2.5-vl',
+            backend: useOpenVino ? 'openvino' : 'ollama',
+            activeDevice: useOpenVino ? activeDevice : null,
+            inferenceEngine: resolvedInference.effectiveEngine
+          }
+        };
+      }
+      throw lastError;
     } finally {
       signal?.removeEventListener?.('abort', onAbort);
       if (this.activeAbortController === controller) {

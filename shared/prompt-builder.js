@@ -28,6 +28,8 @@ export const SYSTEM_PROMPT = `あなたは Google Chrome の画面を操作す�
 6. 簡易ビュワー（別タブ）で画像・動画・PDF・Illustrator (.ai) が開かれている場合は、表示中の画面画像・動画フレーム・抽出テキストを確認でき、必要に応じてビュワー内のボタン（例: 「次のページ」「5秒進む」「再生 / 一時停止」「拡大」）や read_pdf を実行できます。
 7. 目標が完了したら、速やかに action: "done" を返し、message に結果の概要を日本語で記述してください。`;
 
+export const ACTION_OUTPUT_INSTRUCTION = '次の1手のみを JSON オブジェクト1つで出力してください。トップレベルの "action" に使用可能なアクション名を指定し、そのアクションに必要な項目を含めてください。';
+
 function truncate(str, maxLen) {
   if (typeof str !== 'string') return '';
   if (str.length <= maxLen) return str;
@@ -191,6 +193,6 @@ export function buildStepPrompt({
     sections.push(`# 注意\n${loopWarning}`);
   }
 
-  sections.push('# 指示\n次の1手のみを JSON オブジェクトで出力してください。');
+  sections.push(`# 指示\n${ACTION_OUTPUT_INSTRUCTION}`);
   return sections.join('\n\n');
 }

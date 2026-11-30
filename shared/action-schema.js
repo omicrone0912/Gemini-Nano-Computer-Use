@@ -156,7 +156,8 @@ function toOptionalPositiveInt(value) {
   if (value === null || value === undefined || value === '') {
     return undefined;
   }
-  const num = typeof value === 'number' ? value : Number(String(value).replace(/^#/, '').trim());
+  const text = String(value).trim().replace(/^#/, '').replace(/^\[(\d+)\]$/, '$1');
+  const num = typeof value === 'number' ? value : Number(text);
   if (!Number.isFinite(num) || num <= 0) {
     return undefined;
   }
@@ -180,10 +181,13 @@ export function parseActionResponse(rawText) {
   }
 
   const rawAction = String(parsed.action ?? '').trim().toLowerCase();
+  if (!rawAction) {
+    throw new Error('モデルの応答にアクション種別 ("action") が指定されていません。');
+  }
   const normalizedAction = ACTION_ALIASES[rawAction] ?? rawAction;
 
   if (!ACTION_TYPES.includes(normalizedAction)) {
-    throw new Error(`未対応のアクション種別です: "${rawAction || '(empty)'}"`);
+    throw new Error(`未対応のアクション種別です: "${rawAction}"`);
   }
 
   const thought =

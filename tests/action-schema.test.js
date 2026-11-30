@@ -13,6 +13,7 @@ test('parseActionResponse parses valid click action JSON', () => {
   assert.equal(parsed.action, 'click');
   assert.equal(parsed.elementId, 4);
   assert.equal(parsed.thought, '検索ボタンをクリックします');
+  assert.equal(parseActionResponse('{"action":"click","elementId":"[4]"}').elementId, 4);
 });
 
 test('parseActionResponse extracts JSON wrapped in markdown fences and extra text', () => {

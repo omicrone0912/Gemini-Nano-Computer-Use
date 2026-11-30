@@ -480,6 +480,77 @@ test('QwenLocalClient routes NPU and dual-GPU iGPU exclusively to OpenVINO runti
   assert.equal(igpuAction.usage.activeDevice, 'GPU');
 });
 
+test('OpenVINO iGPU retries a successful HTTP response with an empty action on the same device', async () => {
+  const chatRequests = [];
+  const client = new QwenLocalClient({
+    inferenceEngine: INFERENCE_ENGINES.GPU_INTEGRATED,
+    deviceDetection: {
+      devices: {
+        gpu_integrated: { available: true },
+        gpu_pcie: { available: true }
+      }
+    },
+    fetchImpl: async (url, init) => {
+      if (url === `${OPENVINO_DEFAULT_ENDPOINT}/api/tags`) {
+        return Response.json({
+          serverVersion: 2,
+          devices: ['GPU'],
+          models: [{ name: QWEN_DEFAULT_MODEL }]
+        });
+      }
+      assert.equal(url, `${OPENVINO_DEFAULT_ENDPOINT}/api/chat`);
+      chatRequests.push(JSON.parse(init.body));
+      const output = chatRequests.length === 1
+        ? { thought: '次の操作を検討', action: '' }
+        : { thought: '対象をクリック', action: 'click', elementId: 2 };
+      return Response.json({ message: { content: JSON.stringify(output) } });
+    }
+  });
+
+  await client.initialize({ useVision: true });
+  const result = await client.decideAction({
+    promptText: '画面の対象をクリック',
+    image: new Uint8Array([1, 2, 3]),
+    referenceImages: [{ name: 'ref.png', dataUrl: 'data:image/png;base64,BAUG' }]
+  });
+
+  assert.equal(chatRequests.length, 2);
+  for (const body of chatRequests) {
+    assert.equal(body.options.device, 'GPU');
+    assert.equal(body.format, undefined);
+    assert.deepEqual(body.messages[1].images, ['AQID', 'BAUG']);
+  }
+  assert.match(chatRequests[1].messages[1].content, /出力形式の再指定[\s\S]*トップレベルの "action"/);
+  assert.equal(result.action.action, 'click');
+  assert.equal(result.action.elementId, 2);
+  assert.equal(result.usage.activeDevice, 'GPU');
+  assert.equal(result.usage.usedConstraint, false);
+  assert.equal(result.usage.usedVision, true);
+});
+
+test('QwenLocalClient rejects repeated missing actions without dropping the screenshot', async () => {
+  const chatRequests = [];
+  const client = new QwenLocalClient({
+    inferenceEngine: INFERENCE_ENGINES.GPU_INTEGRATED,
+    deviceDetection: {
+      devices: {
+        gpu_integrated: { available: true },
+        gpu_pcie: { available: true }
+      }
+    },
+    fetchImpl: async (_url, init) => {
+      chatRequests.push(JSON.parse(init.body));
+      return Response.json({ message: { content: '{}' } });
+    }
+  });
+
+  await assert.rejects(
+    () => client.decideAction({ promptText: '画面を確認', image: new Uint8Array([1, 2, 3]) }),
+    /"action".*指定されていません/
+  );
+  assert.deepEqual(chatRequests.map((body) => body.messages[1].images), [['AQID'], ['AQID']]);
+});
+
 test('buildOpenVinoLauncherBatPayload and buildOpenVinoLauncherZipPayload emit valid NPU runtime assets', async () => {
   const batPayload = buildOpenVinoLauncherBatPayload('qwen2.5vl:3b', 'NPU');
   assert.equal(batPayload.filename, OPENVINO_LAUNCHER_BAT_FILENAME);

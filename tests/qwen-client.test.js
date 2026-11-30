@@ -643,7 +643,7 @@ test('resolveDeterminingDownloadSuggestion preserves .bat/.zip filenames and has
   assert.equal(hasExpectedFileExtension('C:\\Users\\user\\Downloads\\download', 'install-qwen25vl.bat'), false);
 });
 
-test('resolveAiProvider enforces local CPU/NPU/iGPU routing even when Chrome Gemini Nano is available', () => {
+test('resolveAiProvider enforces local CPU/NPU/iGPU routing when Qwen is enabled and allows integrated GPU with Nano when Qwen is off', () => {
   for (const engine of [INFERENCE_ENGINES.CPU, INFERENCE_ENGINES.NPU, INFERENCE_ENGINES.GPU_INTEGRATED]) {
     const forced = resolveAiProvider({
       useQwenFallback: true,
@@ -654,7 +654,9 @@ test('resolveAiProvider enforces local CPU/NPU/iGPU routing even when Chrome Gem
     assert.equal(forced.provider, 'qwen_local');
     assert.equal(forced.useQwenNow, true);
     assert.equal(forced.forcedByInferenceEngine, true);
+  }
 
+  for (const engine of [INFERENCE_ENGINES.CPU, INFERENCE_ENGINES.NPU]) {
     const blocked = resolveAiProvider({
       useQwenFallback: false,
       qwenUsageMode: QWEN_USAGE_MODES.FALLBACK,
@@ -664,6 +666,19 @@ test('resolveAiProvider enforces local CPU/NPU/iGPU routing even when Chrome Gem
     assert.equal(blocked.provider, 'nano');
     assert.equal(blocked.blockedByNanoGpuOnly, true);
   }
+
+  const igpuNano = resolveAiProvider({
+    useQwenFallback: false,
+    qwenUsageMode: QWEN_USAGE_MODES.FALLBACK,
+    nanoStatus: 'available',
+    inferenceEngine: INFERENCE_ENGINES.GPU_INTEGRATED
+  });
+  assert.deepEqual(igpuNano, {
+    provider: 'nano',
+    useQwenNow: false,
+    useQwenFallback: false,
+    mode: 'disabled'
+  });
 });
 
 test('createStickyOffscreenClientAdapter prevents AgentController.run double-initialize from resetting CPU/NPU to Nano GPU', async () => {

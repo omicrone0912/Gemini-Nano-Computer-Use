@@ -961,7 +961,7 @@ async function startBackgroundRun({ tabId = null, startUrl = '', goal, settings 
       ok: false,
       fallbackToForeground: false,
       error:
-        'Chrome 内蔵 Gemini Nano は GPU のみで動作します。CPU / NPU / 内蔵GPU で推論するには設定 (⚙) から「Qwen 2.5 VL (ローカル) を使用する」を ON にしてください。'
+        'Chrome 内蔵 Gemini Nano では CPU / NPU 固定ができません。CPU / NPU で推論するには設定 (⚙) から「Qwen 2.5 VL (ローカル) を使用する」を ON にしてください。'
     };
   }
   const resolvedProvider = merged.provider || providerPlan.provider;

@@ -272,15 +272,27 @@ function updateInferenceEngineNote() {
     requestedEngine,
     detection: detectedHardware
   });
-  els.inferenceEngineNote.textContent = `${resolved.note}（Chrome 内蔵 Gemini Nano は常に GPU 実行のため、CPU/NPU/内蔵GPU を選んだ場合は Qwen 2.5 VL を使用します）`;
   const qwenEnabled = Boolean(els.useQwenFallbackCheckbox?.checked);
+  const hasDiscreteGpu = Boolean(detectedHardware?.devices?.gpu_pcie?.available);
+
+  if (!qwenEnabled && requestedEngine === INFERENCE_ENGINES.GPU_INTEGRATED) {
+    els.inferenceEngineNote.textContent = hasDiscreteGpu
+      ? 'Chrome 内蔵 Gemini Nano で実行します（併用PCで内蔵GPUへ固定したい場合は Windows のグラフィックス設定で Chrome を「省電力」にするか、Qwen 2.5 VL を ON にしてください）。'
+      : 'CPU内蔵 GPU で Chrome 内蔵 Gemini Nano を実行します。';
+    els.inferenceEngineWarning.textContent = hasDiscreteGpu
+      ? '※ 外付け GPU との併用環境では Chrome 側の既定GPU が使われる場合があります（実行自体はそのまま可能です）。'
+      : resolved.warning || '';
+    els.inferenceEngineWarning.classList.toggle('hidden', !els.inferenceEngineWarning.textContent);
+    return;
+  }
+
+  els.inferenceEngineNote.textContent = `${resolved.note}（Chrome 内蔵 Gemini Nano は常に GPU 実行のため、CPU/NPU を選んだ場合は Qwen 2.5 VL を使用します）`;
   const needsLocalQwen =
     requestedEngine === INFERENCE_ENGINES.CPU ||
-    requestedEngine === INFERENCE_ENGINES.NPU ||
-    requestedEngine === INFERENCE_ENGINES.GPU_INTEGRATED;
+    requestedEngine === INFERENCE_ENGINES.NPU;
   const warnText =
     !qwenEnabled && needsLocalQwen
-      ? '※ CPU / NPU / 内蔵GPU での推論を有効にするには、下の「Qwen 2.5 VL (ローカル) を使用する」を ON にしてください（OFF のままでは Gemini Nano の GPU 推論しか使えないため実行を停止します）。'
+      ? '※ CPU / NPU での推論を有効にするには、下の「Qwen 2.5 VL (ローカル) を使用する」を ON にしてください（OFF のままでは Gemini Nano の GPU 推論しか使えないため実行を停止します）。'
       : resolved.warning || '';
   els.inferenceEngineWarning.textContent = warnText;
   els.inferenceEngineWarning.classList.toggle('hidden', !warnText);
@@ -934,7 +946,7 @@ async function refreshAvailability() {
     els.statusDot.className = 'status-dot error';
     els.statusText.textContent = `${
       INFERENCE_ENGINE_LABELS[selectedEngine] || selectedEngine
-    } が選択されています。Gemini Nano は GPU 専用のため、設定 (⚙) から Qwen 2.5 VL (ローカル) を ON にしてください。`;
+    } が選択されています。Chrome 内蔵 Gemini Nano では CPU / NPU 固定ができないため、設定 (⚙) から Qwen 2.5 VL (ローカル) を ON にしてください。`;
     els.openSettingsFromStatusBtn.classList.remove('hidden');
     els.setupGuide.classList.add('hidden');
   } else if (qwenForced && qwenReady) {
@@ -1442,7 +1454,10 @@ function handleAgentEvent(event, { replaying = false } = {}) {
           event.activeDevice || INFERENCE_ENGINE_LABELS[event.inferenceEngine] || 'ローカル';
         engineBadge = `Ollama ${label}`;
       } else if (String(event.apiVariant || '').includes('LanguageModel')) {
-        engineBadge = 'Gemini Nano (GPU)';
+        const isIgpuMode =
+          event.inferenceEngine === INFERENCE_ENGINES.GPU_INTEGRATED &&
+          !detectedHardware?.devices?.gpu_pcie?.available;
+        engineBadge = isIgpuMode ? 'Gemini Nano (内蔵GPU)' : 'Gemini Nano (GPU)';
       }
       els.stepCounter.textContent = engineBadge ? `${engineBadge} ・ ${modeLabel}` : modeLabel;
       break;
@@ -1624,7 +1639,7 @@ async function startRun({ startUrl = '' } = {}) {
     els.resultBanner.className = 'result-banner error';
     els.resultBanner.textContent = `推論エンジンに「${
       INFERENCE_ENGINE_LABELS[baseSettings.inferenceEngine] || baseSettings.inferenceEngine
-    }」が選択されていますが、Chrome 内蔵 Gemini Nano は GPU 専用です。設定 (⚙) から「Qwen 2.5 VL (ローカル) を使用する」を ON にしてください。`;
+    }」が選択されていますが、Chrome 内蔵 Gemini Nano では CPU / NPU 固定ができません。設定 (⚙) から「Qwen 2.5 VL (ローカル) を使用する」を ON にしてください。`;
     els.resultBanner.classList.remove('hidden');
     openSettingsModal();
     return;

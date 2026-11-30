@@ -30,10 +30,11 @@ export function resolveAiProvider({
   nanoStatus = 'unavailable',
   inferenceEngine = INFERENCE_ENGINES.AUTO
 } = {}) {
-  const needsExplicitLocalDevice =
+  const blockedWithoutQwen =
     inferenceEngine === INFERENCE_ENGINES.CPU ||
-    inferenceEngine === INFERENCE_ENGINES.NPU ||
-    inferenceEngine === INFERENCE_ENGINES.GPU_INTEGRATED;
+    inferenceEngine === INFERENCE_ENGINES.NPU;
+  const preferLocalDeviceWhenQwenEnabled =
+    blockedWithoutQwen || inferenceEngine === INFERENCE_ENGINES.GPU_INTEGRATED;
 
   if (!useQwenFallback) {
     const base = {
@@ -42,7 +43,7 @@ export function resolveAiProvider({
       useQwenFallback: false,
       mode: 'disabled'
     };
-    if (needsExplicitLocalDevice) {
+    if (blockedWithoutQwen) {
       return { ...base, blockedByNanoGpuOnly: true };
     }
     return base;
@@ -58,7 +59,7 @@ export function resolveAiProvider({
       mode
     };
   }
-  if (needsExplicitLocalDevice) {
+  if (preferLocalDeviceWhenQwenEnabled) {
     return {
       provider: 'qwen_local',
       useQwenNow: true,

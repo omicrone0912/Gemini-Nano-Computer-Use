@@ -71,6 +71,22 @@ export function describeFatalInferenceError(error) {
   return `推論エンジンを利用できないため、実行を停止しました: ${msg}`;
 }
 
+/** Compact element list passed to the action parser so it can resolve an omitted elementId. */
+export function buildElementHints(snapshot) {
+  const elements = Array.isArray(snapshot?.elements) ? snapshot.elements.slice(0, 60) : [];
+  return elements.map((el) => ({
+    id: el.id,
+    tag: el.tag,
+    role: el.role,
+    inputType: el.inputType,
+    label: el.label,
+    placeholder: el.placeholder,
+    ariaLabel: el.ariaLabel,
+    disabled: Boolean(el.disabled),
+    editable: Boolean(el.editable)
+  }));
+}
+
 function summarizeAction(action) {
   if (!action) return '';
   switch (action.action) {
@@ -272,6 +288,7 @@ export class AgentController {
             promptText,
             image: initResult.multimodal ? image : null,
             referenceImages,
+            elementHints: buildElementHints(snapshot),
             signal
           });
         } catch (error) {

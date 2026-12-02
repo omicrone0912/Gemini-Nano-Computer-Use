@@ -184,7 +184,7 @@ export function createStickyOffscreenClientAdapter({
       return sendInit();
     },
 
-    async decideAction({ promptText, image, referenceImages = [], signal } = {}) {
+    async decideAction({ promptText, image, referenceImages = [], elementHints = null, signal } = {}) {
       if (signal?.aborted) {
         throw abortError();
       }
@@ -202,7 +202,8 @@ export function createStickyOffscreenClientAdapter({
         rawScreenshotDataUrl: image?.rawScreenshotDataUrl || null,
         snapshot: image?.snapshot || null,
         maxImageWidth: image?.maxImageWidth || 768,
-        referenceImages: Array.isArray(referenceImages) ? referenceImages : []
+        referenceImages: Array.isArray(referenceImages) ? referenceImages : [],
+        elementHints: Array.isArray(elementHints) ? elementHints : null
       };
       try {
         if (typeof ensureOffscreen === 'function') {
@@ -1955,7 +1956,7 @@ export class QwenLocalClient {
     };
   }
 
-  async decideAction({ promptText, image = null, referenceImages = [], signal } = {}) {
+  async decideAction({ promptText, image = null, referenceImages = [], elementHints = null, signal } = {}) {
     if (!this.fetch) {
       throw new Error('fetch が利用できません。');
     }
@@ -2019,6 +2020,7 @@ export class QwenLocalClient {
             correction,
             '表示情報を報告して完了する場合の書式例 {"thought":"情報を確認した","action":"done","message":"ページのタイトルは見本ページです。"}',
             '指定されたボタンを押す場合の書式例 {"thought":"指定ボタンを選択","action":"click","elementId":123}',
+            '入力欄に文字を入力する場合の書式例 {"thought":"検索欄に入力","action":"type","elementId":45,"text":"入力する文字列"}',
             '以下の観察結果と目標に基づいて、実際のアクションと値を決めてください。',
             '',
             content
@@ -2103,7 +2105,7 @@ export class QwenLocalClient {
 
         let action;
         try {
-          action = parseActionResponse(rawText);
+          action = parseActionResponse(rawText, { elements: elementHints });
         } catch (error) {
           // Invalid output gets a format correction with the same visual context.
           if (attempt.retry) throw error;

@@ -242,7 +242,7 @@ export class NanoClient {
     return found.api.create(options);
   }
 
-  async decideAction({ promptText, image = null, referenceImages = [], signal } = {}) {
+  async decideAction({ promptText, image = null, referenceImages = [], elementHints = null, signal } = {}) {
     const stepSession = await this._createStepSession(signal);
     const useImage = Boolean(image && this.multimodalEnabled);
     const validRefs = this.multimodalEnabled && Array.isArray(referenceImages)
@@ -335,7 +335,7 @@ export class NanoClient {
         }
       }
 
-      const action = parseActionResponse(result.rawText);
+      const action = parseActionResponse(result.rawText, { elements: elementHints });
       const usage = {
         inputUsage: stepSession.inputUsage ?? null,
         inputQuota: stepSession.inputQuota ?? null,

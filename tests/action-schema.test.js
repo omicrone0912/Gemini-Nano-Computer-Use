@@ -79,3 +79,49 @@ test('parseActionResponse normalizes open_tab, switch_tab, and close_tab actions
   const closeTab = parseActionResponse('{"thought":"閉じる","action":"close_tab"}');
   assert.equal(closeTab.action, 'close_tab');
 });
+
+test('parseActionResponse accepts elementId written with alternate keys or decorated strings', () => {
+  const cases = [
+    { elementId: '[12] 検索ボックス' },
+    { elementId: '要素12' },
+    { element: 12 },
+    { element: { id: 12 } },
+    { target: '#12' },
+    { element_index: '12' },
+    { elementID: 12 }
+  ];
+  for (const extra of cases) {
+    const action = parseActionResponse(JSON.stringify({ thought: '入力', action: 'type', text: 'hello', ...extra }));
+    assert.equal(action.elementId, 12, JSON.stringify(extra));
+  }
+});
+
+test('parseActionResponse infers a missing type elementId only when unambiguous', () => {
+  const elements = [
+    { id: 1, tag: 'a', label: 'ホーム' },
+    { id: 2, tag: 'input', inputType: 'search', placeholder: 'サイト内検索' },
+    { id: 3, tag: 'button', inputType: 'submit', label: '検索' }
+  ];
+  // Single text field on the page
+  const single = parseActionResponse('{"thought":"検索する","action":"type","text":"東京"}', { elements });
+  assert.equal(single.elementId, 2);
+
+  // ID mentioned only in thought
+  const fromThought = parseActionResponse('{"thought":"[7] の入力欄に入力","action":"type","text":"x"}');
+  assert.equal(fromThought.elementId, 7);
+
+  // Label match picks one of several fields
+  const many = [
+    { id: 4, tag: 'input', inputType: 'text', label: '氏名' },
+    { id: 5, tag: 'input', inputType: 'email', label: 'メールアドレス' }
+  ];
+  const byLabel = parseActionResponse('{"thought":"メールアドレス欄に入力","action":"type","value":"a@b.jp"}', { elements: many });
+  assert.equal(byLabel.elementId, 5);
+  assert.equal(byLabel.text, 'a@b.jp');
+
+  // Ambiguous: still an error (no guessing)
+  assert.throws(
+    () => parseActionResponse('{"thought":"入力する","action":"type","text":"x"}', { elements: many }),
+    /type アクションには正の整数 elementId が必要です/
+  );
+});

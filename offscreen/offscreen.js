@@ -125,6 +125,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             promptText: message.promptText,
             image,
             referenceImages: Array.isArray(message.referenceImages) ? message.referenceImages : [],
+            elementHints: Array.isArray(message.elementHints) ? message.elementHints : null,
             signal
           });
           activeAbortController = null;

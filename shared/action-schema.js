@@ -153,21 +153,124 @@ export function extractJsonObjectString(rawText) {
 }
 
 function toOptionalPositiveInt(value) {
-  if (value === null || value === undefined || value === '') {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
     return undefined;
   }
-  const text = String(value).trim().replace(/^#/, '').replace(/^\[(\d+)\]$/, '$1');
-  const num = typeof value === 'number' ? value : Number(text);
-  if (!Number.isFinite(num) || num <= 0) {
-    return undefined;
+  if (typeof value === 'object') {
+    // e.g. {"element": {"id": 12}}
+    return Array.isArray(value)
+      ? toOptionalPositiveInt(value[0])
+      : toOptionalPositiveInt(value.elementId ?? value.id ?? value.index);
   }
-  return Math.trunc(num);
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined;
+  }
+  // "12", "#12", "[12]", "[12] 検索ボックス", "要素12", "id=12"
+  const match = String(value).match(/\d+/);
+  if (!match) return undefined;
+  const num = Number(match[0]);
+  return num > 0 ? num : undefined;
+}
+
+const ELEMENT_ID_KEYS = Object.freeze([
+  'elementId',
+  'element_id',
+  'elementID',
+  'ElementId',
+  'element-id',
+  'element',
+  'elementIndex',
+  'element_index',
+  'targetId',
+  'target_id',
+  'target',
+  'index',
+  'ref',
+  'id'
+]);
+
+const ELEMENTS_REQUIRING_ID = new Set(['click', 'type', 'select']);
+
+function pickElementId(parsed) {
+  for (const key of ELEMENT_ID_KEYS) {
+    if (parsed[key] === undefined || parsed[key] === null || parsed[key] === '') continue;
+    const id = toOptionalPositiveInt(parsed[key]);
+    if (id !== undefined) return id;
+  }
+  return undefined;
+}
+
+/** Element IDs explicitly referenced in free text such as thought: "[12]", "#12", "要素12", "elementId 12". */
+function findReferencedElementIds(text) {
+  const ids = new Set();
+  const source = String(text || '');
+  const patterns = [
+    /\[(\d+)\]/g,
+    /#(\d+)/g,
+    /要素\s*(?:番号|ID)?\s*[:：]?\s*(\d+)/gi,
+    /element\s*_?(?:id)?\s*[:=]?\s*(\d+)/gi
+  ];
+  for (const re of patterns) {
+    for (const m of source.matchAll(re)) {
+      const n = Number(m[1]);
+      if (n > 0) ids.add(n);
+    }
+  }
+  return [...ids];
+}
+
+const TEXT_INPUT_TYPES = new Set(['', 'text', 'search', 'email', 'url', 'tel', 'password', 'number']);
+const TEXT_ROLES = new Set(['textbox', 'searchbox', 'combobox']);
+
+function isTextEditableElement(el) {
+  if (!el || el.disabled) return false;
+  if (el.tag === 'textarea' || el.editable) return true;
+  if (el.tag === 'input') return TEXT_INPUT_TYPES.has(String(el.inputType || '').toLowerCase());
+  return TEXT_ROLES.has(String(el.role || '').toLowerCase());
 }
 
 /**
- * Parse and validate an action object returned by Gemini Nano.
+ * Fill in a missing elementId only when the target is unambiguous:
+ * one ID referenced in thought/message, a single matching control on the page,
+ * or a single control whose label/placeholder is mentioned in thought.
  */
-export function parseActionResponse(rawText) {
+function inferElementId(actionType, parsedText, elements) {
+  const list = Array.isArray(elements) ? elements.filter((el) => Number(el?.id) > 0) : [];
+  const knownIds = new Set(list.map((el) => Number(el.id)));
+
+  const referenced = findReferencedElementIds(parsedText).filter(
+    (id) => knownIds.size === 0 || knownIds.has(id)
+  );
+  if (referenced.length === 1) return referenced[0];
+  if (list.length === 0) return undefined;
+
+  let candidates;
+  if (actionType === 'type') {
+    candidates = list.filter(isTextEditableElement);
+  } else if (actionType === 'select') {
+    candidates = list.filter((el) => el.tag === 'select' && !el.disabled);
+  } else {
+    return undefined;
+  }
+  if (referenced.length > 1) {
+    const narrowed = candidates.filter((el) => referenced.includes(Number(el.id)));
+    if (narrowed.length === 1) return Number(narrowed[0].id);
+  }
+  if (candidates.length === 1) return Number(candidates[0].id);
+
+  const text = String(parsedText || '');
+  const byLabel = candidates.filter((el) =>
+    [el.label, el.placeholder, el.ariaLabel].some((s) => typeof s === 'string' && s.trim().length >= 2 && text.includes(s.trim()))
+  );
+  return byLabel.length === 1 ? Number(byLabel[0].id) : undefined;
+}
+
+/**
+ * Parse and validate an action object returned by Gemini Nano / Qwen.
+ * `context.elements` (the current snapshot's element list) lets a missing elementId be inferred
+ * when the target is unambiguous.
+ */
+export function parseActionResponse(rawText, { elements = null } = {}) {
   const jsonText = extractJsonObjectString(rawText);
   let parsed;
   try {
@@ -200,13 +303,21 @@ export function parseActionResponse(rawText) {
     action: normalizedAction
   };
 
-  const elementId = toOptionalPositiveInt(parsed.elementId ?? parsed.element_id ?? parsed.id);
+  let elementId = pickElementId(parsed);
+  if (elementId === undefined && ELEMENTS_REQUIRING_ID.has(normalizedAction)) {
+    elementId = inferElementId(
+      normalizedAction,
+      [parsed.thought, parsed.message, parsed.reason].filter((s) => typeof s === 'string').join('\n'),
+      elements
+    );
+  }
   if (elementId !== undefined) {
     action.elementId = elementId;
   }
 
-  if (parsed.text !== undefined && parsed.text !== null) {
-    action.text = String(parsed.text);
+  const textValue = parsed.text ?? parsed.value ?? parsed.input ?? parsed.content;
+  if (textValue !== undefined && textValue !== null && typeof textValue !== 'object') {
+    action.text = String(textValue);
   }
 
   if (parsed.key !== undefined && parsed.key !== null && String(parsed.key).trim()) {
@@ -266,7 +377,9 @@ export function parseActionResponse(rawText) {
       break;
     case 'type':
       if (!action.elementId) {
-        throw new Error('type アクションには正の整数 elementId が必要です。');
+        throw new Error(
+          'type アクションには正の整数 elementId が必要です（入力先を「操作可能な要素一覧」の [番号] で指定してください）。'
+        );
       }
       if (action.text === undefined) {
         throw new Error('type アクションには text が必要です。');

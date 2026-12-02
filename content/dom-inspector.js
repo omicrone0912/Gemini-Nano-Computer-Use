@@ -389,6 +389,7 @@
         value,
         checked,
         disabled,
+        editable: el.isContentEditable || undefined,
         href,
         options: optionsList,
         rect: {

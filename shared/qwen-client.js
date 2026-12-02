@@ -18,7 +18,7 @@ export const OPENVINO_LAUNCHER_ZIP_FILENAME = 'start-openvino-npu.zip';
 export const OPENVINO_NATIVE_HOST_NAME = 'com.nanocu.openvino_host';
 export const OPENVINO_SETUP_BAT_FILENAME = 'setup-openvino-1click.bat';
 export const OPENVINO_SETUP_ZIP_FILENAME = 'setup-openvino-1click.zip';
-export const OPENVINO_MIN_SERVER_VERSION = 2;
+export const OPENVINO_MIN_SERVER_VERSION = 3;
 
 export const QWEN_MODEL_OPTIONS = Object.freeze([
   { value: 'qwen2.5vl:3b', label: 'Qwen 2.5 VL 3B（軽量・推奨 約3.2GB）' },
@@ -126,6 +126,46 @@ export function createStickyOffscreenClientAdapter({
     return next;
   };
 
+  const abortError = () => {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    return err;
+  };
+
+  const sendInit = async () => {
+    initialized = false;
+    cachedInit = null;
+    if (typeof ensureOffscreen === 'function') {
+      await ensureOffscreen();
+    }
+    const res = await sendMessage({
+      target: 'offscreen',
+      type: MSG_TYPES.OFFSCREEN_NANO_INIT,
+      useVision: Boolean(stickyConfig.useVision),
+      systemPrompt: stickyConfig.systemPrompt || SYSTEM_PROMPT,
+      provider: stickyConfig.provider || 'auto',
+      useQwenFallback: Boolean(stickyConfig.useQwenFallback),
+      qwenModel: stickyConfig.qwenModel,
+      qwenEndpoint: stickyConfig.qwenEndpoint,
+      inferenceEngine: stickyConfig.inferenceEngine,
+      deviceDetection: stickyConfig.deviceDetection || null,
+      systemHardware: stickyConfig.systemHardware || null
+    });
+    if (!res?.ok) {
+      throw new Error(res?.error || 'Offscreen AI の初期化に失敗しました。');
+    }
+    initialized = true;
+    cachedInit = {
+      multimodal: Boolean(res.multimodal),
+      apiVariant: res.apiVariant,
+      backend: res.backend || null,
+      activeDevice: res.activeDevice || null,
+      inferenceEngine: res.inferenceEngine || stickyConfig.inferenceEngine || null,
+      model: res.model || stickyConfig.qwenModel || null
+    };
+    return cachedInit;
+  };
+
   return {
     async initialize(overrides = {}) {
       const nextProvider = overrides.provider;
@@ -141,43 +181,12 @@ export function createStickyOffscreenClientAdapter({
       if (initialized && cachedInit && !configChanged) {
         return cachedInit;
       }
-
-      if (typeof ensureOffscreen === 'function') {
-        await ensureOffscreen();
-      }
-      const res = await sendMessage({
-        target: 'offscreen',
-        type: MSG_TYPES.OFFSCREEN_NANO_INIT,
-        useVision: Boolean(stickyConfig.useVision),
-        systemPrompt: stickyConfig.systemPrompt || SYSTEM_PROMPT,
-        provider: stickyConfig.provider || 'auto',
-        useQwenFallback: Boolean(stickyConfig.useQwenFallback),
-        qwenModel: stickyConfig.qwenModel,
-        qwenEndpoint: stickyConfig.qwenEndpoint,
-        inferenceEngine: stickyConfig.inferenceEngine,
-        deviceDetection: stickyConfig.deviceDetection || null,
-        systemHardware: stickyConfig.systemHardware || null
-      });
-      if (!res?.ok) {
-        throw new Error(res?.error || 'Offscreen AI の初期化に失敗しました。');
-      }
-      initialized = true;
-      cachedInit = {
-        multimodal: Boolean(res.multimodal),
-        apiVariant: res.apiVariant,
-        backend: res.backend || null,
-        activeDevice: res.activeDevice || null,
-        inferenceEngine: res.inferenceEngine || stickyConfig.inferenceEngine || null,
-        model: res.model || stickyConfig.qwenModel || null
-      };
-      return cachedInit;
+      return sendInit();
     },
 
     async decideAction({ promptText, image, referenceImages = [], signal } = {}) {
       if (signal?.aborted) {
-        const err = new Error('Aborted');
-        err.name = 'AbortError';
-        throw err;
+        throw abortError();
       }
       const onAbort = () => {
         Promise.resolve(
@@ -185,21 +194,33 @@ export function createStickyOffscreenClientAdapter({
         ).catch(() => {});
       };
       signal?.addEventListener?.('abort', onAbort, { once: true });
+      const decideMessage = {
+        target: 'offscreen',
+        type: MSG_TYPES.OFFSCREEN_NANO_DECIDE,
+        provider: stickyConfig.provider || 'auto',
+        promptText,
+        rawScreenshotDataUrl: image?.rawScreenshotDataUrl || null,
+        snapshot: image?.snapshot || null,
+        maxImageWidth: image?.maxImageWidth || 768,
+        referenceImages: Array.isArray(referenceImages) ? referenceImages : []
+      };
       try {
-        const res = await sendMessage({
-          target: 'offscreen',
-          type: MSG_TYPES.OFFSCREEN_NANO_DECIDE,
-          promptText,
-          rawScreenshotDataUrl: image?.rawScreenshotDataUrl || null,
-          snapshot: image?.snapshot || null,
-          maxImageWidth: image?.maxImageWidth || 768,
-          referenceImages: Array.isArray(referenceImages) ? referenceImages : []
-        });
+        if (typeof ensureOffscreen === 'function') {
+          await ensureOffscreen();
+        }
+        let res = await sendMessage(decideMessage);
+        if (res?.needsInit) {
+          // The offscreen document lost its client (recreated / destroyed). Re-initialize with the
+          // sticky provider instead of letting it silently fall back to Gemini Nano.
+          await sendInit();
+          if (signal?.aborted) {
+            throw abortError();
+          }
+          res = await sendMessage(decideMessage);
+        }
         if (!res?.ok) {
           if (res?.aborted) {
-            const err = new Error('Aborted');
-            err.name = 'AbortError';
-            throw err;
+            throw abortError();
           }
           throw new Error(res?.error || 'Offscreen 推論に失敗しました。');
         }
@@ -364,13 +385,18 @@ MODEL_REPO_MAP = {
     "qwen2.5vl:3b": "llmware/Qwen2.5-VL-3B-Instruct-ov-int4-npu",
     "qwen2.5vl:7b": "OpenVINO/Qwen2.5-VL-7B-Instruct-int4-ov",
 }
-SERVER_VERSION = 2
+SERVER_VERSION = 3
 ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "NanoCU-OpenVINO"
 MODELS_DIR = ROOT / "models"
 CACHE_DIR = ROOT / "cache"
+
+NPU_MAX_PROMPT = max(256, int(os.environ.get("NANOCU_NPU_MAX_PROMPT_LEN") or 4096))
+NPU_MIN_RESP = max(64, int(os.environ.get("NANOCU_NPU_MIN_RESPONSE_LEN") or 256))
+NPU_DEFAULT_PROMPT = 1024
 _core = None
 _lock = threading.Lock()
 _pipes = {}
+_limits = {}
 
 def get_core():
     global _core
@@ -421,14 +447,14 @@ def resolve_dev(req, avail):
                     return d
             except Exception:
                 return d
-        raise RuntimeError(f"Integrated GPU not available in OpenVINO (detected: {avail}). External PCIe GPUs are excluded.")
+        raise RuntimeError(f"Integrated GPU not available in OpenVINO (detected: {avail}).")
     if r in ("NPU", "CPU"):
         if r in avail:
             return r
         for d in avail:
             if d.upper().startswith(r):
                 return d
-    raise RuntimeError(f"Requested OpenVINO device '{r}' is not available (detected: {avail}). External CUDA GPUs are never used.")
+    raise RuntimeError(f"Requested OpenVINO device '{r}' is not available (detected: {avail}).")
 
 def get_pipe(tag, dev):
     d = model_dir(tag)
@@ -439,20 +465,25 @@ def get_pipe(tag, dev):
             return _pipes[(tag, dev)]
         import openvino_genai as ov_genai
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        npu = dev.upper().startswith("NPU")
         cfgs = []
-        if dev.upper().startswith("NPU"):
-            cfgs.append({"CACHE_DIR": str(CACHE_DIR), "DEVICE_PROPERTIES": {"NPU": {"MAX_PROMPT_LEN": 4096, "MIN_RESPONSE_LEN": 256}}})
-        cfgs.append({"CACHE_DIR": str(CACHE_DIR)})
-        p = None
-        for cfg in cfgs:
+        if npu:
+            props = {"MAX_PROMPT_LEN": NPU_MAX_PROMPT, "MIN_RESPONSE_LEN": NPU_MIN_RESP}
+            cfgs += [("npu+cache", {**props, "CACHE_DIR": str(CACHE_DIR)}, NPU_MAX_PROMPT), ("npu", dict(props), NPU_MAX_PROMPT)]
+        cfgs += [("cache", {"CACHE_DIR": str(CACHE_DIR)}, NPU_DEFAULT_PROMPT if npu else None), ("default", {}, NPU_DEFAULT_PROMPT if npu else None)]
+        p, lim, errs = None, None, []
+        for label, cfg, cl in cfgs:
             try:
                 p = ov_genai.VLMPipeline(str(d), dev, **cfg)
+                lim = cl
                 break
-            except Exception:
-                pass
+            except Exception as e:
+                errs.append(f"{label}: {e}")
+                print(f"[OpenVINO] {label}@{dev} failed: {e}", flush=True)
         if p is None:
-            p = ov_genai.VLMPipeline(str(d), dev)
+            raise RuntimeError(f"VLMPipeline load failed on {dev}: " + " | ".join(errs))
         _pipes[(tag, dev)] = p
+        _limits[(tag, dev)] = {"max_prompt_len": lim, "max_new_tokens": NPU_MIN_RESP if npu else None}
         return p
 
 def decode_img(b64, max_edge=512):
@@ -466,6 +497,45 @@ def decode_img(b64, max_edge=512):
     if arr.ndim == 3:
         arr = np.expand_dims(arr, axis=0)
     return ov.Tensor(arr)
+
+def img_tokens(t):
+    try:
+        s = list(t.get_shape())
+        return -(-int(s[-3]) // 28) * -(-int(s[-2]) // 28) + 2
+    except Exception:
+        return 400
+
+def fmt_prompt(msgs):
+    return "\\n\\n".join(f"[{(m.get('role') or 'user').upper()}]\\n{str(m.get('content') or '').strip()}" for m in msgs if str(m.get("content") or "").strip())
+
+def count_tokens(pipe, prompt):
+    try:
+        return int(pipe.get_tokenizer().encode(prompt).input_ids.data.shape[-1])
+    except Exception:
+        return int(len(prompt) / 1.3)
+
+def fit_prompt(pipe, msgs, budget):
+    msgs = [dict(m) for m in (msgs or [])]
+    prompt = fmt_prompt(msgs)
+    n = count_tokens(pipe, prompt)
+    if n <= budget:
+        return prompt, n, False
+    idx = [i for i, m in enumerate(msgs) if str(m.get("role") or "user").lower() != "system"] or list(range(len(msgs)))
+    t = max(idx, key=lambda i: len(str(msgs[i].get("content") or "")))
+    mark = "\\n…（NPU の入力長上限に合わせて一部省略）…\\n"
+    for _ in range(6):
+        c = str(msgs[t].get("content") or "")
+        keep = max(200, int(len(c) * budget / max(1, n) * 0.92) - len(mark))
+        if keep >= len(c):
+            keep = int(len(c) * 0.85)
+        head = int(keep * 0.7)
+        tail = keep - head
+        msgs[t]["content"] = c[:head] + mark + (c[-tail:] if tail > 0 else "")
+        prompt = fmt_prompt(msgs)
+        n = count_tokens(pipe, prompt)
+        if n <= budget:
+            break
+    return prompt, n, True
 
 def pull_repo(tag, cb=None):
     from huggingface_hub import snapshot_download
@@ -531,17 +601,28 @@ class Handler(BaseHTTPRequestHandler):
                 devs, _ = get_devices()
                 dev = resolve_dev(req_dev, devs)
                 pipe = get_pipe(tag, dev)
-                tensors = [decode_img(b) for m in msgs for b in (m.get("images") or [])]
-                parts = [f"[{(m.get('role') or 'user').upper()}]\\n{str(m.get('content') or '').strip()}" for m in msgs if str(m.get("content") or "").strip()]
-                prompt = "\\n\\n".join(parts)
-                if tensors and "<image>" not in prompt:
-                    prompt = ("\\n".join(["<image>"] * len(tensors))) + "\\n" + prompt
+                lim = _limits.get((tag, dev)) or {}
+                edge = 448 if dev.upper().startswith("NPU") else 512
+                tensors = [decode_img(b, edge) for m in msgs for b in (m.get("images") or [])]
+                mp = lim.get("max_prompt_len")
+                if mp:
+                    it = sum(img_tokens(t) for t in tensors)
+                    while tensors and it > mp // 2:
+                        tensors.pop(); it = sum(img_tokens(t) for t in tensors)
+                    prompt, pt, trimmed = fit_prompt(pipe, msgs, max(256, mp - it - 96))
+                    if trimmed:
+                        print(f"[OpenVINO] prompt trimmed ~{pt}+{it}/{mp}", flush=True)
+                else:
+                    prompt = fmt_prompt(msgs)
+                mt = int(opts.get("num_predict") or 384)
+                if lim.get("max_new_tokens"):
+                    mt = min(mt, int(lim["max_new_tokens"]))
                 with _lock:
                     if tensors:
-                        try: res = pipe.generate(prompt, images=tensors, max_new_tokens=int(opts.get("num_predict") or 384))
-                        except TypeError: res = pipe.generate(prompt, image=tensors[0], max_new_tokens=int(opts.get("num_predict") or 384))
+                        try: res = pipe.generate(prompt, images=tensors, max_new_tokens=mt)
+                        except TypeError: res = pipe.generate(prompt, image=tensors[0], max_new_tokens=mt)
                     else:
-                        res = pipe.generate(prompt, max_new_tokens=int(opts.get("num_predict") or 384))
+                        res = pipe.generate(prompt, max_new_tokens=mt)
                 txt = res.texts[0] if hasattr(res, "texts") and res.texts else str(res)
                 self._json(200, {"model": tag, "backend": "openvino_genai", "device": dev, "message": {"role": "assistant", "content": txt}, "done": True})
             except Exception as e:
@@ -1546,7 +1627,7 @@ export class QwenLocalClient {
           activeDevice: targetDevice,
           multimodal: false,
           model: this.model,
-          message: `OpenVINO ランタイムが旧バージョン (v${serverVersion}) のまま起動しています。「ランタイムを最新版へ更新」を押して更新・再起動してください（GPU/CPU の MAX_PROMPT_LEN エラー修正済み）。`
+          message: `OpenVINO ランタイムが旧バージョン (v${serverVersion}) のまま起動しています。「ランタイムを最新版へ更新」を押して更新・再起動してください（NPU の入力長設定・GPU/CPU の MAX_PROMPT_LEN エラー修正済み）。`
         };
       }
 

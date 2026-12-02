@@ -434,7 +434,7 @@ test('QwenLocalClient routes NPU and dual-GPU iGPU exclusively to OpenVINO runti
         return new Response(
           JSON.stringify({
             ok: true,
-            serverVersion: 2,
+            serverVersion: 3,
             backend: 'openvino_genai',
             devices: ['CPU', 'GPU', 'NPU'],
             models: [{ name: 'qwen2.5vl:3b' }]
@@ -493,7 +493,7 @@ test('OpenVINO iGPU retries a successful HTTP response with an empty action on t
     fetchImpl: async (url, init) => {
       if (url === `${OPENVINO_DEFAULT_ENDPOINT}/api/tags`) {
         return Response.json({
-          serverVersion: 2,
+          serverVersion: 3,
           devices: ['GPU'],
           models: [{ name: QWEN_DEFAULT_MODEL }]
         });
@@ -909,7 +909,7 @@ test('QwenLocalClient.initialize in CPU mode evicts GPU-cached Ollama model and 
       ovCalls.push({ url, body });
       if (url === `${OPENVINO_DEFAULT_ENDPOINT}/api/tags`) {
         return new Response(
-          JSON.stringify({ ok: true, serverVersion: 2, devices: ['CPU', 'NPU'], models: [{ name: 'qwen2.5vl:3b' }] }),
+          JSON.stringify({ ok: true, serverVersion: 3, devices: ['CPU', 'NPU'], models: [{ name: 'qwen2.5vl:3b' }] }),
           { status: 200 }
         );
       }
@@ -1008,7 +1008,78 @@ test('OpenVINO v1 server detection returns needs_server_update and upgrade comma
   const decodedServer = extractBlock('SERVER_PY');
   const decodedHost = extractBlock('HOST_PY');
   const decodedBat = extractBlock('HOST_BAT');
-  assert.match(decodedServer, /SERVER_VERSION\s*=\s*2/);
+  assert.match(decodedServer, /SERVER_VERSION\s*=\s*3/);
   assert.match(decodedHost, /def upgrade_runtime/);
   assert.ok(decodedBat.startsWith('@echo off'));
+});
+
+test('sticky offscreen adapter re-initializes instead of falling back to Gemini Nano when offscreen lost its client', async () => {
+  const sent = [];
+  let offscreenReady = false;
+  const adapter = createStickyOffscreenClientAdapter({
+    ensureOffscreen: async () => {},
+    sendMessage: async (msg) => {
+      sent.push(msg);
+      if (msg.type === MSG_TYPES.OFFSCREEN_NANO_INIT) {
+        offscreenReady = true;
+        return { ok: true, multimodal: true, backend: 'openvino', activeDevice: 'NPU' };
+      }
+      if (msg.type === MSG_TYPES.OFFSCREEN_NANO_DECIDE) {
+        if (!offscreenReady) {
+          return { ok: false, needsInit: true, error: 'not initialized' };
+        }
+        return { ok: true, action: { action: 'done', message: 'ok' }, usage: { activeDevice: 'NPU' } };
+      }
+      return { ok: true };
+    },
+    defaultInit: { provider: 'qwen_local', inferenceEngine: INFERENCE_ENGINES.NPU, qwenModel: 'qwen2.5vl:3b' }
+  });
+
+  await adapter.initialize();
+  // Simulate the offscreen document being recreated (module state reset to Gemini Nano default)
+  offscreenReady = false;
+  const res = await adapter.decideAction({ promptText: 'test' });
+
+  assert.equal(res.action.action, 'done');
+  const types = sent.map((m) => m.type);
+  assert.deepEqual(types, [
+    MSG_TYPES.OFFSCREEN_NANO_INIT,
+    MSG_TYPES.OFFSCREEN_NANO_DECIDE,
+    MSG_TYPES.OFFSCREEN_NANO_INIT,
+    MSG_TYPES.OFFSCREEN_NANO_DECIDE
+  ]);
+  assert.ok(sent.filter((m) => m.type === MSG_TYPES.OFFSCREEN_NANO_DECIDE).every((m) => m.provider === 'qwen_local'));
+  assert.equal(sent[2].provider, 'qwen_local');
+  assert.equal(sent[2].inferenceEngine, INFERENCE_ENGINES.NPU);
+});
+
+test('embedded OpenVINO server passes NPU MAX_PROMPT_LEN as top-level property and matches scripts/ server version', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { serverSourceB64 } = getOpenVinoUpgradePayloads();
+  const embedded = new TextDecoder().decode(base64ToUint8Array(serverSourceB64));
+  const scriptSource = await readFile(new URL('../scripts/openvino-vlm-server.py', import.meta.url), 'utf8');
+
+  for (const [label, src] of [['embedded', embedded], ['scripts', scriptSource]]) {
+    assert.match(src, /SERVER_VERSION = 3\b/, label);
+    assert.match(src, /"MAX_PROMPT_LEN": NPU_MAX_PROMPT/, label);
+    assert.doesNotMatch(src, /"DEVICE_PROPERTIES"/, label);
+    assert.doesNotMatch(src, /\["<image>"\]/, label);
+  }
+  assert.match(embedded, /def fit_prompt\(/);
+  assert.match(scriptSource, /def fit_messages_to_budget\(/);
+});
+
+test('OpenVINO v2 runtime (pre NPU prompt-length fix) is reported as needs_server_update', async () => {
+  const client = new QwenLocalClient({
+    model: 'qwen2.5vl:3b',
+    inferenceEngine: INFERENCE_ENGINES.NPU,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({ ok: true, serverVersion: 2, devices: ['CPU', 'NPU'], models: [{ name: 'qwen2.5vl:3b' }] }),
+        { status: 200 }
+      )
+  });
+  const avail = await client.checkAvailability();
+  assert.equal(avail.status, 'needs_server_update');
+  assert.equal(avail.serverVersion, 2);
 });

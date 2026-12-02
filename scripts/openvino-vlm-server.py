@@ -19,14 +19,33 @@ MODEL_REPO_MAP = {
     "qwen2.5vl:7b": "OpenVINO/Qwen2.5-VL-7B-Instruct-int4-ov",
 }
 
-SERVER_VERSION = 2
+SERVER_VERSION = 3
 DEFAULT_ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "NanoCU-OpenVINO"
 MODELS_DIR = DEFAULT_ROOT / "models"
 CACHE_DIR = DEFAULT_ROOT / "cache"
 
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(256, int(os.environ.get(name) or default))
+    except ValueError:
+        return default
+
+
+# NPU compiles the language model with static shapes: the prompt (text + image tokens) must fit
+# MAX_PROMPT_LEN and the KV cache leaves MIN_RESPONSE_LEN tokens for the answer.
+# OpenVINO GenAI's built-in default is only 1024, which the agent prompt always exceeds.
+NPU_MAX_PROMPT_LEN = _env_int("NANOCU_NPU_MAX_PROMPT_LEN", 4096)
+NPU_MIN_RESPONSE_LEN = _env_int("NANOCU_NPU_MIN_RESPONSE_LEN", 256)
+NPU_DEFAULT_PROMPT_LEN = 1024
+NPU_IMAGE_MAX_EDGE = 448
+DEFAULT_IMAGE_MAX_EDGE = 512
+PROMPT_TEMPLATE_MARGIN = 96
+
 _core = None
 _pipe_lock = threading.Lock()
 _pipelines = {}
+_pipeline_limits = {}
 
 
 def get_core():
@@ -116,34 +135,108 @@ def get_or_load_pipeline(model_tag: str, target_device: str):
         import openvino_genai as ov_genai
 
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        is_npu = target_device.upper().startswith("NPU")
+        # (label, kwargs, max_prompt_len or None when no static prompt limit applies)
         configs = []
-        if target_device.upper().startswith("NPU"):
-            configs.append(
-                {
-                    "CACHE_DIR": str(CACHE_DIR),
-                    "DEVICE_PROPERTIES": {
-                        "NPU": {
-                            "MAX_PROMPT_LEN": 4096,
-                            "MIN_RESPONSE_LEN": 256,
-                        }
-                    },
-                }
-            )
-        configs.append({"CACHE_DIR": str(CACHE_DIR)})
+        if is_npu:
+            # NPU pipeline options must be top-level properties; nesting them under
+            # DEVICE_PROPERTIES leaves GenAI at its 1024-token default prompt length.
+            npu_props = {
+                "MAX_PROMPT_LEN": NPU_MAX_PROMPT_LEN,
+                "MIN_RESPONSE_LEN": NPU_MIN_RESPONSE_LEN,
+            }
+            configs.append(("npu+cache", {**npu_props, "CACHE_DIR": str(CACHE_DIR)}, NPU_MAX_PROMPT_LEN))
+            configs.append(("npu", dict(npu_props), NPU_MAX_PROMPT_LEN))
+        configs.append(("cache", {"CACHE_DIR": str(CACHE_DIR)}, NPU_DEFAULT_PROMPT_LEN if is_npu else None))
+        configs.append(("default", {}, NPU_DEFAULT_PROMPT_LEN if is_npu else None))
 
         pipe = None
-        last_exc = None
-        for cfg in configs:
+        limit = None
+        errors = []
+        for label, cfg, cfg_limit in configs:
             try:
+                print(f"[OpenVINO] Loading {model_tag} on {target_device} ({label})...", flush=True)
                 pipe = ov_genai.VLMPipeline(str(mdir), target_device, **cfg)
+                limit = cfg_limit
                 break
             except Exception as exc:
-                last_exc = exc
+                errors.append(f"{label}: {exc}")
+                print(f"[OpenVINO] Pipeline config '{label}' failed on {target_device}: {exc}", flush=True)
         if pipe is None:
-            pipe = ov_genai.VLMPipeline(str(mdir), target_device)
+            raise RuntimeError(
+                f"Failed to load VLMPipeline on {target_device}: " + " | ".join(errors)
+            )
+        if is_npu and limit == NPU_DEFAULT_PROMPT_LEN:
+            print(
+                f"[OpenVINO] WARNING: NPU pipeline loaded without MAX_PROMPT_LEN; prompts are limited to "
+                f"{NPU_DEFAULT_PROMPT_LEN} tokens and will be shortened.",
+                flush=True,
+            )
 
         _pipelines[cache_key] = pipe
+        _pipeline_limits[cache_key] = {
+            "max_prompt_len": limit,
+            "max_new_tokens": NPU_MIN_RESPONSE_LEN if is_npu else None,
+        }
         return pipe
+
+
+def get_pipeline_limits(model_tag: str, target_device: str) -> dict:
+    return _pipeline_limits.get((model_tag, target_device)) or {}
+
+
+def estimate_image_tokens(tensor) -> int:
+    """Qwen2.5-VL: one visual token per 28x28 patch after resize to multiples of 28."""
+    try:
+        shape = list(tensor.get_shape())
+        height, width = int(shape[-3]), int(shape[-2])
+    except Exception:
+        return 400
+    return -(-height // 28) * -(-width // 28) + 2
+
+
+def count_prompt_tokens(pipe, prompt: str):
+    try:
+        ids = pipe.get_tokenizer().encode(prompt).input_ids
+        return int(ids.data.shape[-1])
+    except Exception:
+        return None
+
+
+def fit_messages_to_budget(pipe, messages: list, budget_tokens: int):
+    """
+    Shorten the longest non-system message (head + tail kept) until the prompt fits the
+    NPU's static prompt length. Returns (prompt, token_count_or_None, was_trimmed).
+    """
+    msgs = [dict(m) for m in (messages or [])]
+    prompt = format_chat_prompt(msgs)
+    tokens = count_prompt_tokens(pipe, prompt)
+    if tokens is None:
+        # No tokenizer access: rough Japanese/English estimate (~1.3 chars per token).
+        tokens = int(len(prompt) / 1.3)
+    if tokens <= budget_tokens:
+        return prompt, tokens, False
+
+    candidates = [i for i, m in enumerate(msgs) if str(m.get("role") or "user").lower() != "system"]
+    if not candidates:
+        candidates = list(range(len(msgs)))
+    target = max(candidates, key=lambda i: len(str(msgs[i].get("content") or "")))
+    marker = "\n…（NPU の入力長上限に合わせて一部省略）…\n"
+    for _ in range(6):
+        content = str(msgs[target].get("content") or "")
+        overflow_ratio = budget_tokens / max(1, tokens)
+        keep = max(200, int(len(content) * overflow_ratio * 0.92) - len(marker))
+        if keep >= len(content):
+            keep = int(len(content) * 0.85)
+        head = int(keep * 0.7)
+        tail = keep - head
+        msgs[target]["content"] = content[:head] + marker + (content[-tail:] if tail > 0 else "")
+        prompt = format_chat_prompt(msgs)
+        counted = count_prompt_tokens(pipe, prompt)
+        tokens = counted if counted is not None else int(len(prompt) / 1.3)
+        if tokens <= budget_tokens:
+            break
+    return prompt, tokens, True
 
 
 def decode_base64_image_tensor(b64_data: str, max_edge: int = 512):
@@ -162,18 +255,16 @@ def decode_base64_image_tensor(b64_data: str, max_edge: int = 512):
     return ov.Tensor(arr)
 
 
-def format_chat_prompt(messages: list, image_count: int) -> str:
+def format_chat_prompt(messages: list) -> str:
+    # Images are not tagged here: OpenVINO GenAI inserts the model's own vision tokens for
+    # each image when the prompt has no image tags (a literal "<image>" is just wasted text).
     parts = []
     for msg in messages or []:
         role = str(msg.get("role") or "user").upper()
         content = str(msg.get("content") or "").strip()
         if content:
             parts.append(f"[{role}]\n{content}")
-    prompt = "\n\n".join(parts)
-    if image_count > 0 and "<image>" not in prompt:
-        tags = "\n".join(["<image>"] * image_count)
-        prompt = f"{tags}\n{prompt}"
-    return prompt
+    return "\n\n".join(parts)
 
 
 def pull_model_repo(model_tag: str, progress_cb=None):
@@ -298,14 +389,36 @@ class OpenVinoHandler(BaseHTTPRequestHandler):
                 devices, _ = get_device_inventory()
                 target_device = resolve_target_device(requested_device, devices)
                 pipe = get_or_load_pipeline(model_tag, target_device)
+                limits = get_pipeline_limits(model_tag, target_device)
+                is_npu = target_device.upper().startswith("NPU")
 
+                max_edge = NPU_IMAGE_MAX_EDGE if is_npu else DEFAULT_IMAGE_MAX_EDGE
                 tensors = []
                 for msg in messages:
                     for b64 in msg.get("images") or []:
-                        tensors.append(decode_base64_image_tensor(b64))
+                        tensors.append(decode_base64_image_tensor(b64, max_edge=max_edge))
 
-                prompt = format_chat_prompt(messages, len(tensors))
+                max_prompt_len = limits.get("max_prompt_len")
+                if max_prompt_len:
+                    image_tokens = sum(estimate_image_tokens(t) for t in tensors)
+                    # Drop images (last first) if they alone would leave too little room for text.
+                    while tensors and image_tokens > max_prompt_len // 2:
+                        tensors.pop()
+                        image_tokens = sum(estimate_image_tokens(t) for t in tensors)
+                    budget = max(256, max_prompt_len - image_tokens - PROMPT_TEMPLATE_MARGIN)
+                    prompt, prompt_tokens, trimmed = fit_messages_to_budget(pipe, messages, budget)
+                    if trimmed:
+                        print(
+                            f"[OpenVINO] Prompt shortened to ~{prompt_tokens} tokens "
+                            f"(+{image_tokens} image tokens) for {target_device} limit {max_prompt_len}.",
+                            flush=True,
+                        )
+                else:
+                    prompt = format_chat_prompt(messages)
+
                 max_tokens = int(options.get("num_predict") or 384)
+                if limits.get("max_new_tokens"):
+                    max_tokens = min(max_tokens, int(limits["max_new_tokens"]))
 
                 with _pipe_lock:
                     if tensors:

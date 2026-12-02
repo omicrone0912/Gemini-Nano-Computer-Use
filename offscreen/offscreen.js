@@ -6,6 +6,11 @@ import { annotateScreenshot } from '../sidepanel/annotator.js';
 
 const nanoClient = new NanoClient(globalThis);
 let activeClient = nanoClient;
+// Provider that the current activeClient was initialized for. null = not initialized in this
+// document instance (e.g. the offscreen document was recreated). DECIDE must never fall back
+// to Gemini Nano implicitly in that state: on NPU/CPU selections that would spawn the Chrome
+// model process every step ("The model process crashed too many times ...").
+let activeProvider = null;
 let activeAbortController = null;
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -27,6 +32,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           };
 
           let result;
+          activeProvider = null;
           const deviceDetection =
             message.deviceDetection ||
             (await detectInferenceDevices(globalThis, {
@@ -78,11 +84,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
               activeClient = qwenClient;
             }
           }
+          activeProvider = activeClient === nanoClient ? 'nano' : 'qwen_local';
           sendResponse({ ok: true, ...result });
           break;
         }
 
         case MSG_TYPES.OFFSCREEN_NANO_DECIDE: {
+          const wantsLocal = message.provider === 'qwen_local';
+          if (!activeProvider || (wantsLocal && activeProvider !== 'qwen_local')) {
+            sendResponse({
+              ok: false,
+              needsInit: true,
+              error: 'Offscreen の AI クライアントが初期化されていません（再初期化が必要です）。'
+            });
+            break;
+          }
           if (activeAbortController) {
             activeAbortController.abort();
           }
@@ -138,6 +154,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           }
           await activeClient.destroy();
           activeClient = nanoClient;
+          activeProvider = null;
           sendResponse({ ok: true });
           break;
         }

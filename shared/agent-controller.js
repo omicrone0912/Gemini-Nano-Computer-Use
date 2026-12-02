@@ -27,6 +27,50 @@ function sleep(ms, signal) {
   });
 }
 
+/** Stop the run after this many inference failures in a row (no step limit exists otherwise). */
+export const MAX_CONSECUTIVE_DECISION_ERRORS = 3;
+
+const FATAL_INFERENCE_ERROR_PATTERNS = [
+  /crashed too many times/i,
+  /model process crashed/i,
+  /chrome:\/\/crashes/i,
+  /Prompt API \(LanguageModel\)/i,
+  /Gemini Nano モデルが利用不可/,
+  /failed to fetch/i,
+  /networkerror/i,
+  /ERR_CONNECTION_REFUSED/i,
+  /ランタイム.*未起動/,
+  /ランタイムが旧バージョン/,
+  /認識されていません/,
+  /not available in OpenVINO/i,
+  /is not available \(detected:/i,
+  /not downloaded/i,
+  /Ollama が見つかりません/
+];
+
+/**
+ * Errors that will never succeed on retry (crashed model process, runtime down, missing device).
+ * Retrying them only floods the timeline with identical step errors.
+ */
+export function isFatalInferenceError(error) {
+  const name = error?.name || '';
+  if (name === 'NotSupportedError' || name === 'NotAllowedError') return true;
+  const msg = String(error?.message || error || '');
+  return FATAL_INFERENCE_ERROR_PATTERNS.some((re) => re.test(msg));
+}
+
+export function describeFatalInferenceError(error) {
+  const msg = String(error?.message || error || '');
+  if (/crashed too many times|model process crashed|chrome:\/\/crashes/i.test(msg)) {
+    return (
+      `Gemini Nano (Chrome 内蔵モデル) のプロセスが繰り返しクラッシュしたため、実行を停止しました: ${msg}\n` +
+      'Chrome はこのモデルバージョンの起動をブロックしています。Chrome を再起動するか、' +
+      '設定で推論エンジン「NPU」/「CPU」(OpenVINO / Ollama の Qwen 2.5 VL) を選択してください。'
+    );
+  }
+  return `推論エンジンを利用できないため、実行を停止しました: ${msg}`;
+}
+
 function summarizeAction(action) {
   if (!action) return '';
   switch (action.action) {
@@ -140,6 +184,7 @@ export class AgentController {
     const history = [];
     let currentGoal = goal.trim();
     let loopWarning = '';
+    let consecutiveDecisionErrors = 0;
     let finalOutcome = { status: 'stopped', message: '実行が終了しました。', history };
 
     try {
@@ -236,6 +281,19 @@ export class AgentController {
           }
           const errMsg = error?.message || String(error);
           this.emit('step_error', { step, error: errMsg, durationMs: Date.now() - stepStart });
+          consecutiveDecisionErrors += 1;
+          if (isFatalInferenceError(error)) {
+            finalOutcome = { status: 'error', message: describeFatalInferenceError(error), history };
+            break;
+          }
+          if (consecutiveDecisionErrors >= MAX_CONSECUTIVE_DECISION_ERRORS) {
+            finalOutcome = {
+              status: 'error',
+              message: `AI の推論が ${consecutiveDecisionErrors} 回連続で失敗したため、実行を停止しました: ${errMsg}`,
+              history
+            };
+            break;
+          }
           history.push({
             step,
             action: { action: 'parse_error', thought: errMsg },
@@ -244,6 +302,7 @@ export class AgentController {
           loopWarning = `前回の出力が不正でした（${errMsg}）。必ず仕様通りの JSON のみを返してください。`;
           continue;
         }
+        consecutiveDecisionErrors = 0;
 
         const { action, usage } = decision;
         this.emit('action_planned', {

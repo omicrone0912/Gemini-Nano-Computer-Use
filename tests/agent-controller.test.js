@@ -424,3 +424,61 @@ test('AgentController AUTO_ALL mode auto-approves sensitive actions, ask_user, a
   assert.equal(outcome.history[0].result.autoApproved, true);
   assert.equal(outcome.history[3].result.blocked, true);
 });
+
+test('AgentController stops immediately on a fatal inference error (Gemini Nano crash) instead of flooding step errors', async () => {
+  const { AgentController: Controller, isFatalInferenceError } = await import('../shared/agent-controller.js');
+  const events = [];
+  let decideCalls = 0;
+  const controller = new Controller({
+    nanoClient: {
+      async initialize() {
+        return { multimodal: false, apiVariant: 'LanguageModel' };
+      },
+      async decideAction() {
+        decideCalls += 1;
+        throw new Error('The model process crashed too many times for this version. Check chrome://crashes for additional information.');
+      }
+    },
+    async observe() {
+      return { snapshot: { restricted: false, url: 'https://example.com', title: 'x', elements: [] } };
+    },
+    async executeAction() {
+      return { ok: true };
+    },
+    onEvent: (ev) => events.push(ev)
+  });
+
+  const outcome = await controller.run({ goal: 'crash test', settings: { actionDelayMs: 0 } });
+  assert.equal(outcome.status, 'error');
+  assert.match(outcome.message, /クラッシュ/);
+  assert.equal(decideCalls, 1);
+  assert.equal(events.filter((e) => e.type === 'step_error').length, 1);
+  assert.equal(isFatalInferenceError(new Error('OpenVINO (NPU) エラー (500): Stage prompt too long')), false);
+});
+
+test('AgentController stops after consecutive non-fatal inference errors', async () => {
+  const { AgentController: Controller, MAX_CONSECUTIVE_DECISION_ERRORS } = await import('../shared/agent-controller.js');
+  let decideCalls = 0;
+  const controller = new Controller({
+    nanoClient: {
+      async initialize() {
+        return { multimodal: false };
+      },
+      async decideAction() {
+        decideCalls += 1;
+        throw new Error('OpenVINO (NPU) エラー (500): generation failed');
+      }
+    },
+    async observe() {
+      return { snapshot: { restricted: false, url: 'https://example.com', title: 'x', elements: [] } };
+    },
+    async executeAction() {
+      return { ok: true };
+    }
+  });
+
+  const outcome = await controller.run({ goal: 'retry test', settings: { actionDelayMs: 0 } });
+  assert.equal(outcome.status, 'error');
+  assert.equal(decideCalls, MAX_CONSECUTIVE_DECISION_ERRORS);
+  assert.match(outcome.message, /連続で失敗/);
+});

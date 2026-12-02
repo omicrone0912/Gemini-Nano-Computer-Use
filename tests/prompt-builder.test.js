@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildStepPrompt } from '../shared/prompt-builder.js';
+import { SYSTEM_PROMPT, buildStepPrompt } from '../shared/prompt-builder.js';
 
 test('buildStepPrompt includes formatted elements, masked password, and image hint', () => {
   const prompt = buildStepPrompt({
@@ -117,4 +117,16 @@ test('buildStepPrompt includes uploaded playbook context when present', () => {
   assert.match(prompt, /ask_user/);
   assert.match(prompt, /\[添付画像 #1: login\.png\]/);
   assert.match(prompt, /1\. \[click\] ログインを押す/);
+});
+
+test('buildStepPrompt restates the user goal in the final instruction section', () => {
+  const prompt = buildStepPrompt({
+    goal: 'Yahoo で「東京 天気」を検索する',
+    snapshot: { url: 'https://www.yahoo.co.jp', title: 'Yahoo', elements: [] },
+    history: []
+  });
+  const lastSection = prompt.slice(prompt.lastIndexOf('# 指示'));
+  assert.match(lastSection, /ユーザーの目標:「Yahoo で「東京 天気」を検索する」/);
+  assert.match(lastSection, /目標に書かれていない操作はせず/);
+  assert.match(SYSTEM_PROMPT, /ユーザーの目標（指示）に忠実に従って/);
 });

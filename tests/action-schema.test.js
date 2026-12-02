@@ -125,3 +125,49 @@ test('parseActionResponse infers a missing type elementId only when unambiguous'
     /type アクションには正の整数 elementId が必要です/
   );
 });
+
+test('parseActionResponse tolerates malformed JSON from small local models', () => {
+  const cases = [
+    ['unescaped inner quotes', '{"thought":"「"検索"」ボタンを押す","action":"click","elementId":3}', { action: 'click', elementId: 3 }],
+    ['inner quote followed by comma', '{"thought":"欄 "氏名", "住所" がある","action":"type","elementId":4,"text":"山田"}', { action: 'type', elementId: 4, text: '山田' }],
+    ['unquoted keys', '{thought: "x", action: "click", elementId: 5}', { action: 'click', elementId: 5 }],
+    ['single quotes', "{'thought': 'x', 'action': 'navigate', 'url': 'https://example.com'}", { action: 'navigate', url: 'https://example.com' }],
+    ['value-less key', '{"thought":"x","action":"type","elementId":2,"text":"a","submit"}', { action: 'type', text: 'a', submit: true }],
+    ['trailing comma', '{"thought":"x","action":"scroll","direction":"down",}', { action: 'scroll', direction: 'down' }],
+    ['missing commas', '{"thought":"x" "action":"click" "elementId":3}', { action: 'click', elementId: 3 }],
+    ['full-width colon', '{"thought"："x","action"："click","elementId"：3}', { action: 'click', elementId: 3 }],
+    ['truncated output', '{"action":"type","elementId":7,"text":"東京都","thought":"検索欄に入力して', { action: 'type', elementId: 7, text: '東京都' }],
+    ['Python literals', "{'thought':'x','action':'type','elementId':3,'text':'a','submit':True}", { action: 'type', submit: true }]
+  ];
+  for (const [label, raw, expected] of cases) {
+    const action = parseActionResponse(raw);
+    for (const [k, v] of Object.entries(expected)) {
+      assert.equal(action[k], v, `${label}: ${k}`);
+    }
+  }
+});
+
+test('parseActionResponse finds the action in alternate output shapes', () => {
+  const cases = [
+    ['nested action object', '{"thought":"x","action":{"type":"click","elementId":3}}', 'click', 3],
+    ['action_type key', '{"thought":"x","action_type":"CLICK","element_id":"[8]"}', 'click', 8],
+    ['type key holds action', '{"type":"click","elementId":2}', 'click', 2],
+    ['action name as key', '{"thought":"x","click":{"elementId":6}}', 'click', 6],
+    ['top-level array', '[{"thought":"x","action":"click","elementId":1}]', 'click', 1],
+    ['thought and action split in two objects', '{"thought":"画面を確認"} {"action":"click","elementId":9}', 'click', 9],
+    ['key: value lines', 'action: click\nelementId: 4', 'click', 4]
+  ];
+  for (const [label, raw, action, elementId] of cases) {
+    const parsed = parseActionResponse(raw);
+    assert.equal(parsed.action, action, label);
+    assert.equal(parsed.elementId, elementId, label);
+  }
+  const nav = parseActionResponse('{"navigate":"https://example.com"}');
+  assert.equal(nav.url, 'https://example.com');
+});
+
+test('parseActionResponse still rejects output without an action and quotes the model output', () => {
+  assert.throws(() => parseActionResponse('{"thought":"考え中です'), /"action".*指定されていません.*モデル出力: \{"thought":"考え中です/);
+  assert.throws(() => parseActionResponse('{"complete": false, "thought":"x"}'), /"action".*指定されていません/);
+  assert.throws(() => parseActionResponse('{}'), /"action".*指定されていません/);
+});

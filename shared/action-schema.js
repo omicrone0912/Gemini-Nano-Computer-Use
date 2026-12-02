@@ -152,6 +152,314 @@ export function extractJsonObjectString(rawText) {
   throw new Error('JSON オブジェクトの終端が閉じていません。');
 }
 
+const QUOTE_PAIRS = Object.freeze({ '"': '"', "'": "'", '“': '”', '”': '”' });
+const BARE_LITERALS = Object.freeze({ true: true, false: false, null: null, True: true, False: false, None: null });
+
+/**
+ * Tolerant JSON reader for small-model output. Handles unescaped quotes inside strings
+ * ("thought":"「"検索"」を押す"), single quotes / unquoted keys, missing ':' or ',',
+ * trailing commas and output that was cut off mid-object (closed implicitly).
+ * Returns { value, end } where end is the index just after the parsed value.
+ */
+export function parseLenientJson(text, start = 0) {
+  const src = String(text ?? '');
+  const n = src.length;
+  let i = start;
+
+  const skipWs = () => {
+    while (i < n && /\s/.test(src[i])) i += 1;
+  };
+
+  const isKeyStartAt = (pos) => {
+    let j = pos;
+    while (j < n && /\s/.test(src[j])) j += 1;
+    if (j >= n || src[j] === '}' || src[j] === ']') return true;
+    const close = QUOTE_PAIRS[src[j]];
+    if (close) {
+      const end = src.indexOf(close, j + 1);
+      if (end === -1) return true;
+      let k = end + 1;
+      while (k < n && /\s/.test(src[k])) k += 1;
+      // `"key":` or a value-less trailing key such as `"submit"}`
+      return src[k] === ':' || src[k] === '：' || src[k] === '}';
+    }
+    const m = /^[A-Za-z_][\w-]*\s*[:：]/.exec(src.slice(j, j + 64));
+    return Boolean(m);
+  };
+
+  const readString = (isKey) => {
+    const close = QUOTE_PAIRS[src[i]];
+    i += 1;
+    let out = '';
+    while (i < n) {
+      const ch = src[i];
+      if (ch === '\\' && i + 1 < n) {
+        const nx = src[i + 1];
+        const map = { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f' };
+        if (nx === 'u' && /^[0-9a-fA-F]{4}$/.test(src.slice(i + 2, i + 6))) {
+          out += String.fromCharCode(parseInt(src.slice(i + 2, i + 6), 16));
+          i += 6;
+        } else {
+          out += map[nx] ?? nx;
+          i += 2;
+        }
+        continue;
+      }
+      if (ch === close || (close === '”' && ch === '"')) {
+        let j = i + 1;
+        while (j < n && /\s/.test(src[j])) j += 1;
+        const next = src[j];
+        // A quote only closes the string when what follows is structural; otherwise it is an
+        // unescaped quote inside the text (e.g. "thought":"「"検索"」ボタンを押す").
+        const ends = isKey
+          ? next === ':' || next === '：' || next === '}' || next === ',' || j >= n
+          : j >= n ||
+            next === '}' ||
+            next === ']' ||
+            (next === ',' && isKeyStartAt(j + 1)) ||
+            (Boolean(QUOTE_PAIRS[next]) && isKeyStartAt(j)); // missing comma before next key
+        if (ends) {
+          i += 1;
+          return out;
+        }
+      }
+      out += ch;
+      i += 1;
+    }
+    return out; // truncated output: close the string implicitly
+  };
+
+  const readBare = (stopChars) => {
+    const begin = i;
+    while (i < n && !stopChars.includes(src[i]) && src[i] !== '\n') i += 1;
+    const token = src.slice(begin, i).trim();
+    if (token in BARE_LITERALS) return BARE_LITERALS[token];
+    if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(token)) return Number(token);
+    return token;
+  };
+
+  const readValue = () => {
+    skipWs();
+    if (i >= n) return undefined;
+    const ch = src[i];
+    if (ch === '{') return readObject();
+    if (ch === '[') return readArray();
+    if (QUOTE_PAIRS[ch]) return readString(false);
+    return readBare(',}]');
+  };
+
+  const readArray = () => {
+    i += 1;
+    const arr = [];
+    while (i < n) {
+      skipWs();
+      if (i >= n) break;
+      if (src[i] === ']') {
+        i += 1;
+        return arr;
+      }
+      if (src[i] === ',') {
+        i += 1;
+        continue;
+      }
+      const before = i;
+      arr.push(readValue());
+      if (i === before) i += 1;
+    }
+    return arr;
+  };
+
+  const readObject = () => {
+    i += 1;
+    const obj = {};
+    while (i < n) {
+      skipWs();
+      if (i >= n) break;
+      const ch = src[i];
+      if (ch === '}') {
+        i += 1;
+        return obj;
+      }
+      if (ch === ',') {
+        i += 1;
+        continue;
+      }
+      const key = QUOTE_PAIRS[ch] ? readString(true) : String(readBare(':：,}'));
+      skipWs();
+      if (src[i] === ':' || src[i] === '：') {
+        i += 1;
+        const before = i;
+        const value = readValue();
+        if (key) obj[key] = value;
+        if (i === before && i < n && !',}'.includes(src[i])) i += 1;
+      } else if (key) {
+        obj[key] = true; // `"submit"` without a value
+      } else {
+        i += 1;
+      }
+    }
+    return obj; // truncated output: close the object implicitly
+  };
+
+  while (i < n && src[i] !== '{' && src[i] !== '[') i += 1;
+  if (i >= n) return { value: undefined, end: n };
+  const value = readValue();
+  return { value, end: i };
+}
+
+/** Every JSON-like object in the output (strict parse first, tolerant fallback). */
+function collectCandidateObjects(rawText) {
+  let text = String(rawText ?? '').trim();
+  const fence = text.match(/```(?:json)?\s*([\s\S]*?)(```|$)/i);
+  if (fence && fence[1] && fence[1].includes('{')) {
+    text = fence[1].trim();
+  }
+  const out = [];
+  let pos = 0;
+  while (out.length < 6) {
+    const brace = text.indexOf('{', pos);
+    const bracket = text.indexOf('[', pos);
+    const start =
+      bracket !== -1 && (brace === -1 || bracket < brace) && /^\[\s*\{/.test(text.slice(bracket)) ? bracket : brace;
+    if (start === -1) break;
+    let value;
+    let end;
+    try {
+      const strict = extractJsonObjectString(text.slice(start));
+      value = JSON.parse(strict);
+      end = start + strict.length;
+    } catch {
+      const lenient = parseLenientJson(text, start);
+      value = lenient.value;
+      end = Math.max(lenient.end, start + 1);
+    }
+    if (value && typeof value === 'object') out.push(value);
+    pos = end;
+  }
+  if (out.length === 0) {
+    // "action: click\nelementId: 12" style output without braces
+    const obj = {};
+    for (const line of text.split(/\r?\n/)) {
+      const m = /^\s*["']?([A-Za-z_][\w-]*)["']?\s*[:：=]\s*(.+?)\s*,?\s*$/.exec(line);
+      if (m) obj[m[1]] = m[2].replace(/^["'“]|["'”]$/g, '');
+    }
+    if (Object.keys(obj).length > 0) out.push(obj);
+  }
+  return out;
+}
+
+const ACTION_KEY_ALIASES = Object.freeze([
+  'action',
+  'action_type',
+  'actiontype',
+  'action_name',
+  'actionname',
+  'next_action',
+  'nextaction',
+  'command',
+  'operation',
+  'op',
+  'tool',
+  'function',
+  'name',
+  'type'
+]);
+const NESTED_CONTAINER_KEYS = Object.freeze([
+  'action',
+  'next_action',
+  'nextaction',
+  'actions',
+  'response',
+  'output',
+  'result',
+  'answer',
+  'step',
+  'arguments',
+  'args',
+  'parameters',
+  'params',
+  'input'
+]);
+
+function normalizeActionName(value) {
+  if (typeof value !== 'string') return '';
+  const raw = value.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  const name = ACTION_ALIASES[raw] ?? raw;
+  return ACTION_TYPES.includes(name) ? name : '';
+}
+
+function lowerKeyed(obj) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const lk = k.toLowerCase();
+    if (!(lk in out)) out[lk] = v;
+  }
+  return out;
+}
+
+/**
+ * Find the action object inside whatever shape the model produced and flatten it to
+ * { action, elementId, text, ... }. Returns { obj, rawAction } (rawAction '' when absent).
+ */
+function locateAction(value, depth = 0) {
+  if (depth > 3 || !value || typeof value !== 'object') return null;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = locateAction(item, depth + 1);
+      if (found?.rawAction) return found;
+    }
+    return null;
+  }
+  const lk = lowerKeyed(value);
+
+  for (const key of ACTION_KEY_ALIASES) {
+    const v = lk[key];
+    if (typeof v === 'string' && v.trim()) {
+      const name = normalizeActionName(v);
+      if (name || key === 'action') {
+        return { obj: { ...value, action: v }, rawAction: v.trim().toLowerCase() };
+      }
+    }
+  }
+
+  // {"action": {"type": "click", "elementId": 3}} / {"next_action": {...}} / {"actions": [...]}
+  for (const key of NESTED_CONTAINER_KEYS) {
+    const inner = lk[key];
+    if (inner && typeof inner === 'object') {
+      const found = locateAction(inner, depth + 1);
+      if (found?.rawAction) {
+        const merged = { ...value, ...found.obj };
+        if (merged.thought === undefined && typeof value.thought === 'string') merged.thought = value.thought;
+        return { obj: merged, rawAction: found.rawAction };
+      }
+    }
+  }
+
+  // {"click": {"elementId": 3}} / {"navigate": "https://..."} / {"click": 3}
+  for (const [k, v] of Object.entries(value)) {
+    const name = k.trim().toLowerCase();
+    if (!ACTION_TYPES.includes(name) || v === false || v === null || v === undefined) continue;
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      return { obj: { ...value, ...v, action: name }, rawAction: name };
+    }
+    const extra = {};
+    if (typeof v === 'number' || /^\s*\[?#?\d+\]?\s*$/.test(String(v))) extra.elementId = v;
+    else if (name === 'navigate' || name === 'open_tab') extra.url = v;
+    else if (name === 'done' || name === 'ask_user') extra.message = v;
+    else if (name === 'press_key') extra.key = v;
+    else if (name === 'scroll') extra.direction = v;
+    else if (name === 'wait') extra.ms = v;
+    else if (v !== true && v !== null && v !== undefined) extra.text = v;
+    return { obj: { ...value, ...extra, action: name }, rawAction: name };
+  }
+  return { obj: value, rawAction: '' };
+}
+
+function outputSnippet(rawText) {
+  const s = String(rawText ?? '').replace(/\s+/g, ' ').trim();
+  return s.length > 160 ? `${s.slice(0, 160)}…` : s;
+}
+
 function toOptionalPositiveInt(value) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
     return undefined;
@@ -271,23 +579,31 @@ function inferElementId(actionType, parsedText, elements) {
  * when the target is unambiguous.
  */
 export function parseActionResponse(rawText, { elements = null } = {}) {
-  const jsonText = extractJsonObjectString(rawText);
-  let parsed;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch (error) {
-    throw new Error(`JSON のパースに失敗しました: ${error.message}`);
+  if (typeof rawText !== 'string') {
+    throw new Error('モデル出力が文字列ではありません。');
+  }
+  const candidates = collectCandidateObjects(rawText);
+  if (candidates.length === 0) {
+    throw new Error(`JSON オブジェクトが見つかりませんでした。（モデル出力: ${outputSnippet(rawText)}）`);
   }
 
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('アクション出力は JSON オブジェクトである必要があります。');
+  let located = null;
+  for (const candidate of candidates) {
+    const found = locateAction(candidate);
+    if (found?.rawAction) {
+      located = found;
+      break;
+    }
+  }
+  if (!located) {
+    throw new Error(
+      `モデルの応答にアクション種別 ("action") が指定されていません。（モデル出力: ${outputSnippet(rawText)}）`
+    );
   }
 
-  const rawAction = String(parsed.action ?? '').trim().toLowerCase();
-  if (!rawAction) {
-    throw new Error('モデルの応答にアクション種別 ("action") が指定されていません。');
-  }
-  const normalizedAction = ACTION_ALIASES[rawAction] ?? rawAction;
+  const parsed = located.obj;
+  const rawAction = located.rawAction;
+  const normalizedAction = normalizeActionName(rawAction) || (ACTION_ALIASES[rawAction] ?? rawAction);
 
   if (!ACTION_TYPES.includes(normalizedAction)) {
     throw new Error(`未対応のアクション種別です: "${rawAction}"`);

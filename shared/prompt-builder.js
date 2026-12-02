@@ -20,7 +20,8 @@ export const SYSTEM_PROMPT = `あなたは Google Chrome の画面を操作す�
 - done: 目標を達成した、またはこれ以上実行できない場合に完了する（必須: message）
 
 【厳守ルール】
-1. 出力は必ず JSON オブジェクト1つのみにしてください（前後に説明文を書かない）。
+0. ユーザーの目標（指示）に忠実に従ってください。目標に書かれた検索語・URL・入力値・対象はそのまま使い、目標に書かれていない操作（無関係なリンクのクリック、別サイトへの移動、ログイン、購入など）は行わないでください。
+1. 出力は必ず JSON オブジェクト1つのみにしてください（前後に説明文を書かない）。thought は1文・60文字以内で簡潔に書いてください。
 2. click / type / select で指定する elementId は、必ず「操作可能な要素一覧」にある番号だけを使ってください。
 3. 画面上に見当たらない情報や操作は、scroll で探すか navigate で移動してください。
 4. 同じ失敗や同じ操作を繰り返さないでください。変化がない場合は別の要素やスクロール、URL遷移を試してください。
@@ -28,7 +29,7 @@ export const SYSTEM_PROMPT = `あなたは Google Chrome の画面を操作す�
 6. 簡易ビュワー（別タブ）で画像・動画・PDF・Illustrator (.ai) が開かれている場合は、表示中の画面画像・動画フレーム・抽出テキストを確認でき、必要に応じてビュワー内のボタン（例: 「次のページ」「5秒進む」「再生 / 一時停止」「拡大」）や read_pdf を実行できます。
 7. 目標が完了したら、速やかに action: "done" を返し、message に結果の概要を日本語で記述してください。`;
 
-export const ACTION_OUTPUT_INSTRUCTION = '次の1手のみを JSON オブジェクト1つで出力してください。トップレベルの "action" に使用可能なアクション名を指定し、そのアクションに必要な項目を含めてください。click / type / select では操作対象の "elementId"（要素一覧の [番号] の数値のみ）を必ず含めてください。';
+export const ACTION_OUTPUT_INSTRUCTION = '次の1手のみを JSON オブジェクト1つで出力してください（thought は60文字以内）。トップレベルの "action" に使用可能なアクション名を指定し、そのアクションに必要な項目を含めてください。click / type / select では操作対象の "elementId"（要素一覧の [番号] の数値のみ）を必ず含めてください。';
 
 function truncate(str, maxLen) {
   if (typeof str !== 'string') return '';
@@ -88,7 +89,7 @@ function formatHistory(history) {
         ? item.result?.promptNote
           ? `成功(${truncate(item.result.promptNote, 240)})`
           : '成功'
-        : `失敗(${item.result?.error || 'error'})`;
+        : `失敗(${truncate(String(item.result?.error || 'error'), 120)})`;
       return `- Step ${item.step}: ${detailParts.join(' ')} -> ${status}`;
     })
     .join('\n');
@@ -193,6 +194,9 @@ export function buildStepPrompt({
     sections.push(`# 注意\n${loopWarning}`);
   }
 
-  sections.push(`# 指示\n${ACTION_OUTPUT_INSTRUCTION}`);
+  // Restate the goal last: small local models weight the end of the prompt most.
+  sections.push(
+    `# 指示\nユーザーの目標:「${truncate(String(goal || '').trim(), 300)}」\nこの目標を達成するために必要な次の1手だけを選んでください。目標に書かれていない操作はせず、目標が既に達成されていれば action: "done" を返してください。\n${ACTION_OUTPUT_INSTRUCTION}`
+  );
   return sections.join('\n\n');
 }

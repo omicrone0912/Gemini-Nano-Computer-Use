@@ -19,7 +19,7 @@ MODEL_REPO_MAP = {
     "qwen2.5vl:7b": "OpenVINO/Qwen2.5-VL-7B-Instruct-int4-ov",
 }
 
-SERVER_VERSION = 3
+SERVER_VERSION = 4
 DEFAULT_ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "NanoCU-OpenVINO"
 MODELS_DIR = DEFAULT_ROOT / "models"
 CACHE_DIR = DEFAULT_ROOT / "cache"
@@ -206,7 +206,7 @@ def count_prompt_tokens(pipe, prompt: str):
 def fit_messages_to_budget(pipe, messages: list, budget_tokens: int):
     """
     Shorten the longest non-system message (head + tail kept) until the prompt fits the
-    NPU's static prompt length. Returns (prompt, token_count_or_None, was_trimmed).
+    NPU's static prompt length. Returns (prompt, token_count, was_trimmed, messages).
     """
     msgs = [dict(m) for m in (messages or [])]
     prompt = format_chat_prompt(msgs)
@@ -215,7 +215,7 @@ def fit_messages_to_budget(pipe, messages: list, budget_tokens: int):
         # No tokenizer access: rough Japanese/English estimate (~1.3 chars per token).
         tokens = int(len(prompt) / 1.3)
     if tokens <= budget_tokens:
-        return prompt, tokens, False
+        return prompt, tokens, False, msgs
 
     candidates = [i for i, m in enumerate(msgs) if str(m.get("role") or "user").lower() != "system"]
     if not candidates:
@@ -236,7 +236,7 @@ def fit_messages_to_budget(pipe, messages: list, budget_tokens: int):
         tokens = counted if counted is not None else int(len(prompt) / 1.3)
         if tokens <= budget_tokens:
             break
-    return prompt, tokens, True
+    return prompt, tokens, True, msgs
 
 
 def decode_base64_image_tensor(b64_data: str, max_edge: int = 512):
@@ -265,6 +265,43 @@ def format_chat_prompt(messages: list) -> str:
         if content:
             parts.append(f"[{role}]\n{content}")
     return "\n\n".join(parts)
+
+
+def _generate(pipe, text: str, tensors: list, max_tokens: int):
+    if tensors:
+        try:
+            return pipe.generate(text, images=tensors, max_new_tokens=max_tokens)
+        except TypeError:
+            return pipe.generate(text, image=tensors[0], max_new_tokens=max_tokens)
+    return pipe.generate(text, max_new_tokens=max_tokens)
+
+
+def generate_with_roles(pipe, messages: list, flat_prompt: str, tensors: list, max_tokens: int):
+    """
+    Send the system prompt as a real system turn (start_chat) so the model's chat template
+    gives it system priority; flattening it into the user text weakens instruction following.
+    Falls back to the flat prompt when chat mode is unavailable on this device/version.
+    """
+    system = "\n\n".join(
+        str(m.get("content") or "").strip()
+        for m in messages or []
+        if str(m.get("role") or "").lower() == "system" and str(m.get("content") or "").strip()
+    )
+    user = "\n\n".join(
+        str(m.get("content") or "").strip()
+        for m in messages or []
+        if str(m.get("role") or "user").lower() != "system" and str(m.get("content") or "").strip()
+    )
+    if system and user and hasattr(pipe, "start_chat"):
+        try:
+            pipe.start_chat(system)
+            try:
+                return _generate(pipe, user, tensors, max_tokens)
+            finally:
+                pipe.finish_chat()
+        except Exception as exc:
+            print(f"[OpenVINO] chat mode failed, using flat prompt: {exc}", flush=True)
+    return _generate(pipe, flat_prompt, tensors, max_tokens)
 
 
 def pull_model_repo(model_tag: str, progress_cb=None):
@@ -406,7 +443,7 @@ class OpenVinoHandler(BaseHTTPRequestHandler):
                         tensors.pop()
                         image_tokens = sum(estimate_image_tokens(t) for t in tensors)
                     budget = max(256, max_prompt_len - image_tokens - PROMPT_TEMPLATE_MARGIN)
-                    prompt, prompt_tokens, trimmed = fit_messages_to_budget(pipe, messages, budget)
+                    prompt, prompt_tokens, trimmed, messages = fit_messages_to_budget(pipe, messages, budget)
                     if trimmed:
                         print(
                             f"[OpenVINO] Prompt shortened to ~{prompt_tokens} tokens "
@@ -421,13 +458,7 @@ class OpenVinoHandler(BaseHTTPRequestHandler):
                     max_tokens = min(max_tokens, int(limits["max_new_tokens"]))
 
                 with _pipe_lock:
-                    if tensors:
-                        try:
-                            res = pipe.generate(prompt, images=tensors, max_new_tokens=max_tokens)
-                        except TypeError:
-                            res = pipe.generate(prompt, image=tensors[0], max_new_tokens=max_tokens)
-                    else:
-                        res = pipe.generate(prompt, max_new_tokens=max_tokens)
+                    res = generate_with_roles(pipe, messages, prompt, tensors, max_tokens)
 
                 text = res.texts[0] if hasattr(res, "texts") and res.texts else str(res)
                 self._send_json(

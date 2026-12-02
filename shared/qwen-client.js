@@ -18,7 +18,7 @@ export const OPENVINO_LAUNCHER_ZIP_FILENAME = 'start-openvino-npu.zip';
 export const OPENVINO_NATIVE_HOST_NAME = 'com.nanocu.openvino_host';
 export const OPENVINO_SETUP_BAT_FILENAME = 'setup-openvino-1click.bat';
 export const OPENVINO_SETUP_ZIP_FILENAME = 'setup-openvino-1click.zip';
-export const OPENVINO_MIN_SERVER_VERSION = 3;
+export const OPENVINO_MIN_SERVER_VERSION = 4;
 
 export const QWEN_MODEL_OPTIONS = Object.freeze([
   { value: 'qwen2.5vl:3b', label: 'Qwen 2.5 VL 3B（軽量・推奨 約3.2GB）' },
@@ -386,13 +386,13 @@ MODEL_REPO_MAP = {
     "qwen2.5vl:3b": "llmware/Qwen2.5-VL-3B-Instruct-ov-int4-npu",
     "qwen2.5vl:7b": "OpenVINO/Qwen2.5-VL-7B-Instruct-int4-ov",
 }
-SERVER_VERSION = 3
+SERVER_VERSION = 4
 ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "NanoCU-OpenVINO"
 MODELS_DIR = ROOT / "models"
 CACHE_DIR = ROOT / "cache"
 
-NPU_MAX_PROMPT = max(256, int(os.environ.get("NANOCU_NPU_MAX_PROMPT_LEN") or 4096))
-NPU_MIN_RESP = max(64, int(os.environ.get("NANOCU_NPU_MIN_RESPONSE_LEN") or 256))
+NPU_MAX_PROMPT = 4096
+NPU_MIN_RESP = 256
 NPU_DEFAULT_PROMPT = 1024
 _core = None
 _lock = threading.Lock()
@@ -424,7 +424,7 @@ def installed_models():
     out = []
     for t in MODEL_REPO_MAP:
         d = model_dir(t)
-        if d.exists() and (any(d.glob("*.xml")) or (d / "openvino_model.xml").exists()):
+        if any(d.glob("*.xml")):
             out.append({"name": t, "model": t, "path": str(d)})
     return out
 
@@ -470,7 +470,7 @@ def get_pipe(tag, dev):
         cfgs = []
         if npu:
             props = {"MAX_PROMPT_LEN": NPU_MAX_PROMPT, "MIN_RESPONSE_LEN": NPU_MIN_RESP}
-            cfgs += [("npu+cache", {**props, "CACHE_DIR": str(CACHE_DIR)}, NPU_MAX_PROMPT), ("npu", dict(props), NPU_MAX_PROMPT)]
+            cfgs += [("npu+cache", {**props, "CACHE_DIR": str(CACHE_DIR)}, NPU_MAX_PROMPT)]
         cfgs += [("cache", {"CACHE_DIR": str(CACHE_DIR)}, NPU_DEFAULT_PROMPT if npu else None), ("default", {}, NPU_DEFAULT_PROMPT if npu else None)]
         p, lim, errs = None, None, []
         for label, cfg, cl in cfgs:
@@ -494,17 +494,11 @@ def decode_img(b64, max_edge=512):
     img = Image.open(io.BytesIO(base64.b64decode(cleaned))).convert("RGB")
     if max(img.size) > max_edge:
         img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-    arr = np.ascontiguousarray(img, dtype=np.uint8)
-    if arr.ndim == 3:
-        arr = np.expand_dims(arr, axis=0)
-    return ov.Tensor(arr)
+    return ov.Tensor(np.expand_dims(np.ascontiguousarray(img, dtype=np.uint8), 0))
 
 def img_tokens(t):
-    try:
-        s = list(t.get_shape())
-        return -(-int(s[-3]) // 28) * -(-int(s[-2]) // 28) + 2
-    except Exception:
-        return 400
+    s = list(t.get_shape())
+    return -(-int(s[-3]) // 28) * -(-int(s[-2]) // 28) + 2
 
 def fmt_prompt(msgs):
     return "\\n\\n".join(f"[{(m.get('role') or 'user').upper()}]\\n{str(m.get('content') or '').strip()}" for m in msgs if str(m.get("content") or "").strip())
@@ -520,10 +514,10 @@ def fit_prompt(pipe, msgs, budget):
     prompt = fmt_prompt(msgs)
     n = count_tokens(pipe, prompt)
     if n <= budget:
-        return prompt, n, False
+        return prompt, n, False, msgs
     idx = [i for i, m in enumerate(msgs) if str(m.get("role") or "user").lower() != "system"] or list(range(len(msgs)))
     t = max(idx, key=lambda i: len(str(msgs[i].get("content") or "")))
-    mark = "\\n…（NPU の入力長上限に合わせて一部省略）…\\n"
+    mark = "\\n…(省略)…\\n"
     for _ in range(6):
         c = str(msgs[t].get("content") or "")
         keep = max(200, int(len(c) * budget / max(1, n) * 0.92) - len(mark))
@@ -536,16 +530,32 @@ def fit_prompt(pipe, msgs, budget):
         n = count_tokens(pipe, prompt)
         if n <= budget:
             break
-    return prompt, n, True
+    return prompt, n, True, msgs
 
-def pull_repo(tag, cb=None):
+def gen(pipe, text, ts, mt):
+    if ts:
+        try: return pipe.generate(text, images=ts, max_new_tokens=mt)
+        except TypeError: return pipe.generate(text, image=ts[0], max_new_tokens=mt)
+    return pipe.generate(text, max_new_tokens=mt)
+
+def gen_roles(pipe, msgs, flat, ts, mt):
+    j = lambda sys_: "\\n\\n".join(str(m.get("content") or "").strip() for m in msgs if (str(m.get("role") or "user").lower() == "system") == sys_ and str(m.get("content") or "").strip())
+    s, u = j(True), j(False)
+    if s and u and hasattr(pipe, "start_chat"):
+        try:
+            pipe.start_chat(s)
+            try: return gen(pipe, u, ts, mt)
+            finally: pipe.finish_chat()
+        except Exception as e:
+            print(f"[OpenVINO] chat mode failed: {e}", flush=True)
+    return gen(pipe, flat, ts, mt)
+
+def pull_repo(tag):
     from huggingface_hub import snapshot_download
     repo = MODEL_REPO_MAP.get(tag) or MODEL_REPO_MAP["qwen2.5vl:3b"]
     dest = model_dir(tag)
     dest.mkdir(parents=True, exist_ok=True)
-    if cb: cb({"status": f"downloading {repo}", "completed": 10, "total": 100})
     snapshot_download(repo_id=repo, local_dir=str(dest))
-    if cb: cb({"status": "success", "completed": 100, "total": 100})
 
 class Handler(BaseHTTPRequestHandler):
     def _cors(self):
@@ -589,7 +599,8 @@ class Handler(BaseHTTPRequestHandler):
             def emit(o): self.wfile.write((json.dumps(o, ensure_ascii=False) + "\\n").encode("utf-8")); self.wfile.flush()
             try:
                 emit({"status": "pulling manifest", "completed": 0, "total": 100})
-                pull_repo(tag, emit)
+                pull_repo(tag)
+                emit({"status": "success", "completed": 100, "total": 100})
             except Exception as e:
                 emit({"error": str(e)})
             return
@@ -608,9 +619,7 @@ class Handler(BaseHTTPRequestHandler):
                 mp = lim.get("max_prompt_len")
                 if mp:
                     it = sum(img_tokens(t) for t in tensors)
-                    while tensors and it > mp // 2:
-                        tensors.pop(); it = sum(img_tokens(t) for t in tensors)
-                    prompt, pt, trimmed = fit_prompt(pipe, msgs, max(256, mp - it - 96))
+                    prompt, pt, trimmed, msgs = fit_prompt(pipe, msgs, max(256, mp - it - 96))
                     if trimmed:
                         print(f"[OpenVINO] prompt trimmed ~{pt}+{it}/{mp}", flush=True)
                 else:
@@ -619,11 +628,7 @@ class Handler(BaseHTTPRequestHandler):
                 if lim.get("max_new_tokens"):
                     mt = min(mt, int(lim["max_new_tokens"]))
                 with _lock:
-                    if tensors:
-                        try: res = pipe.generate(prompt, images=tensors, max_new_tokens=mt)
-                        except TypeError: res = pipe.generate(prompt, image=tensors[0], max_new_tokens=mt)
-                    else:
-                        res = pipe.generate(prompt, max_new_tokens=mt)
+                    res = gen_roles(pipe, msgs, prompt, tensors, mt)
                 txt = res.texts[0] if hasattr(res, "texts") and res.texts else str(res)
                 self._json(200, {"model": tag, "backend": "openvino_genai", "device": dev, "message": {"role": "assistant", "content": txt}, "done": True})
             except Exception as e:

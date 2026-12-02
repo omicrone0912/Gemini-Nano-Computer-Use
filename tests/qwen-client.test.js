@@ -434,7 +434,7 @@ test('QwenLocalClient routes NPU and dual-GPU iGPU exclusively to OpenVINO runti
         return new Response(
           JSON.stringify({
             ok: true,
-            serverVersion: 3,
+            serverVersion: 4,
             backend: 'openvino_genai',
             devices: ['CPU', 'GPU', 'NPU'],
             models: [{ name: 'qwen2.5vl:3b' }]
@@ -493,7 +493,7 @@ test('OpenVINO iGPU retries a successful HTTP response with an empty action on t
     fetchImpl: async (url, init) => {
       if (url === `${OPENVINO_DEFAULT_ENDPOINT}/api/tags`) {
         return Response.json({
-          serverVersion: 3,
+          serverVersion: 4,
           devices: ['GPU'],
           models: [{ name: QWEN_DEFAULT_MODEL }]
         });
@@ -909,7 +909,7 @@ test('QwenLocalClient.initialize in CPU mode evicts GPU-cached Ollama model and 
       ovCalls.push({ url, body });
       if (url === `${OPENVINO_DEFAULT_ENDPOINT}/api/tags`) {
         return new Response(
-          JSON.stringify({ ok: true, serverVersion: 3, devices: ['CPU', 'NPU'], models: [{ name: 'qwen2.5vl:3b' }] }),
+          JSON.stringify({ ok: true, serverVersion: 4, devices: ['CPU', 'NPU'], models: [{ name: 'qwen2.5vl:3b' }] }),
           { status: 200 }
         );
       }
@@ -1008,7 +1008,7 @@ test('OpenVINO v1 server detection returns needs_server_update and upgrade comma
   const decodedServer = extractBlock('SERVER_PY');
   const decodedHost = extractBlock('HOST_PY');
   const decodedBat = extractBlock('HOST_BAT');
-  assert.match(decodedServer, /SERVER_VERSION\s*=\s*3/);
+  assert.match(decodedServer, /SERVER_VERSION\s*=\s*4/);
   assert.match(decodedHost, /def upgrade_runtime/);
   assert.ok(decodedBat.startsWith('@echo off'));
 });
@@ -1060,7 +1060,8 @@ test('embedded OpenVINO server passes NPU MAX_PROMPT_LEN as top-level property a
   const scriptSource = await readFile(new URL('../scripts/openvino-vlm-server.py', import.meta.url), 'utf8');
 
   for (const [label, src] of [['embedded', embedded], ['scripts', scriptSource]]) {
-    assert.match(src, /SERVER_VERSION = 3\b/, label);
+    assert.match(src, /SERVER_VERSION = 4\b/, label);
+    assert.match(src, /start_chat\(/, label);
     assert.match(src, /"MAX_PROMPT_LEN": NPU_MAX_PROMPT/, label);
     assert.doesNotMatch(src, /"DEVICE_PROPERTIES"/, label);
     assert.doesNotMatch(src, /\["<image>"\]/, label);
@@ -1069,17 +1070,47 @@ test('embedded OpenVINO server passes NPU MAX_PROMPT_LEN as top-level property a
   assert.match(scriptSource, /def fit_messages_to_budget\(/);
 });
 
-test('OpenVINO v2 runtime (pre NPU prompt-length fix) is reported as needs_server_update', async () => {
+test('OpenVINO v2/v3 runtimes (pre NPU prompt-length / system-role fixes) are reported as needs_server_update', async () => {
+  for (const serverVersion of [2, 3]) {
+    const client = new QwenLocalClient({
+      model: 'qwen2.5vl:3b',
+      inferenceEngine: INFERENCE_ENGINES.NPU,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ ok: true, serverVersion, devices: ['CPU', 'NPU'], models: [{ name: 'qwen2.5vl:3b' }] }),
+          { status: 200 }
+        )
+    });
+    const avail = await client.checkAvailability();
+    assert.equal(avail.status, 'needs_server_update');
+    assert.equal(avail.serverVersion, serverVersion);
+  }
+});
+
+test('OpenVINO PowerShell one-liner stays within the 32,767-character command limit', () => {
+  for (const model of ['qwen2.5vl:3b', 'qwen2.5vl:7b']) {
+    for (const device of ['NPU', 'GPU']) {
+      const cmd = generateOpenVinoPowerShellOneLiner(model, device, { extensionId: 'abcdefghijklmnopabcdefghijklmnop' });
+      assert.ok(cmd.length < 32767, `${model}/${device}: ${cmd.length}`);
+    }
+  }
+});
+
+test('QwenLocalClient recovers an action from malformed OpenVINO output without an extra request', async () => {
+  const chatRequests = [];
   const client = new QwenLocalClient({
-    model: 'qwen2.5vl:3b',
     inferenceEngine: INFERENCE_ENGINES.NPU,
-    fetchImpl: async () =>
-      new Response(
-        JSON.stringify({ ok: true, serverVersion: 2, devices: ['CPU', 'NPU'], models: [{ name: 'qwen2.5vl:3b' }] }),
-        { status: 200 }
-      )
+    fetchImpl: async (_url, init) => {
+      chatRequests.push(JSON.parse(init.body));
+      // unescaped inner quotes + output cut off before the closing brace
+      return Response.json({
+        message: { content: '{"thought":"「"検索"」欄に入力","action":"type","elementId":4,"text":"東京' }
+      });
+    }
   });
-  const avail = await client.checkAvailability();
-  assert.equal(avail.status, 'needs_server_update');
-  assert.equal(avail.serverVersion, 2);
+  const res = await client.decideAction({ promptText: 'x' });
+  assert.equal(chatRequests.length, 1);
+  assert.equal(res.action.action, 'type');
+  assert.equal(res.action.elementId, 4);
+  assert.equal(res.action.text, '東京');
 });

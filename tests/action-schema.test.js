@@ -207,3 +207,17 @@ test('parseActionResponse supports the extended browser actions', () => {
 function pick(obj, keys) {
   return Object.fromEntries(keys.map((k) => [k, obj[k]]));
 }
+
+test('action schema requires an observation before thought and the parser keeps it', async () => {
+  const { ACTION_RESPONSE_SCHEMA } = await import('../shared/action-schema.js');
+  assert.deepEqual(ACTION_RESPONSE_SCHEMA.required, ['observation', 'thought', 'action']);
+  assert.equal(Object.keys(ACTION_RESPONSE_SCHEMA.properties)[0], 'observation');
+
+  const action = parseActionResponse(
+    '{"observation":"検索結果が10件表示されている","thought":"1件目を開く","action":"click","elementId":4}'
+  );
+  assert.equal(action.observation, '検索結果が10件表示されている');
+
+  // Missing observation is still accepted (unconstrained local models)
+  assert.equal(parseActionResponse('{"thought":"x","action":"click","elementId":4}').observation, undefined);
+});

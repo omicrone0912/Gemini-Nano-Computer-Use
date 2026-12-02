@@ -59,7 +59,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   tabGroupTitle: 'Nano AI',
   tabGroupColor: 'blue',
   maxElements: 60,
-  maxImageWidth: 768,
+  maxImageWidth: 1024,
   actionDelayMs: 650
 });
 

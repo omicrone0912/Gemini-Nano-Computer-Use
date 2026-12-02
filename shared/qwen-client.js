@@ -18,7 +18,7 @@ export const OPENVINO_LAUNCHER_ZIP_FILENAME = 'start-openvino-npu.zip';
 export const OPENVINO_NATIVE_HOST_NAME = 'com.nanocu.openvino_host';
 export const OPENVINO_SETUP_BAT_FILENAME = 'setup-openvino-1click.bat';
 export const OPENVINO_SETUP_ZIP_FILENAME = 'setup-openvino-1click.zip';
-export const OPENVINO_MIN_SERVER_VERSION = 4;
+export const OPENVINO_MIN_SERVER_VERSION = 5;
 
 export const QWEN_MODEL_OPTIONS = Object.freeze([
   { value: 'qwen2.5vl:3b', label: 'Qwen 2.5 VL 3B（軽量・推奨 約3.2GB）' },
@@ -201,7 +201,7 @@ export function createStickyOffscreenClientAdapter({
         promptText,
         rawScreenshotDataUrl: image?.rawScreenshotDataUrl || null,
         snapshot: image?.snapshot || null,
-        maxImageWidth: image?.maxImageWidth || 768,
+        maxImageWidth: image?.maxImageWidth || 1024,
         referenceImages: Array.isArray(referenceImages) ? referenceImages : [],
         elementHints: Array.isArray(elementHints) ? elementHints : null
       };
@@ -386,7 +386,7 @@ MODEL_REPO_MAP = {
     "qwen2.5vl:3b": "llmware/Qwen2.5-VL-3B-Instruct-ov-int4-npu",
     "qwen2.5vl:7b": "OpenVINO/Qwen2.5-VL-7B-Instruct-int4-ov",
 }
-SERVER_VERSION = 4
+SERVER_VERSION = 5
 ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "NanoCU-OpenVINO"
 MODELS_DIR = ROOT / "models"
 CACHE_DIR = ROOT / "cache"
@@ -614,7 +614,7 @@ class Handler(BaseHTTPRequestHandler):
                 dev = resolve_dev(req_dev, devs)
                 pipe = get_pipe(tag, dev)
                 lim = _limits.get((tag, dev)) or {}
-                edge = 448 if dev.upper().startswith("NPU") else 512
+                edge = 672 if dev.upper().startswith("NPU") else 1024
                 tensors = [decode_img(b, edge) for m in msgs for b in (m.get("images") or [])]
                 mp = lim.get("max_prompt_len")
                 if mp:
@@ -2023,9 +2023,9 @@ export class QwenLocalClient {
         if (useOpenVino) {
           content = [
             correction,
-            '表示情報を報告して完了する場合の書式例 {"thought":"情報を確認した","action":"done","message":"ページのタイトルは見本ページです。"}',
-            '指定されたボタンを押す場合の書式例 {"thought":"指定ボタンを選択","action":"click","elementId":123}',
-            '入力欄に文字を入力する場合の書式例 {"thought":"検索欄に入力","action":"type","elementId":45,"text":"入力する文字列"}',
+            '表示情報を報告して完了する場合の書式例 {"observation":"検索結果ページに見本ページの情報が表示されている","thought":"必要な情報を確認できた","action":"done","message":"ページのタイトルは見本ページです。"}',
+            '指定されたボタンを押す場合の書式例 {"observation":"フォームが表示され、送信ボタン[123]が有効","thought":"指定ボタンを押す","action":"click","elementId":123}',
+            '入力欄に文字を入力する場合の書式例 {"observation":"トップページで検索欄[45]が空のまま","thought":"検索欄に入力する","action":"type","elementId":45,"text":"入力する文字列"}',
             '以下の観察結果と目標に基づいて、実際のアクションと値を決めてください。',
             '',
             content

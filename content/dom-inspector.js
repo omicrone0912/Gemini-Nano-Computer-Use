@@ -379,6 +379,63 @@
     return raw.slice(0, maxChars);
   }
 
+  /**
+   * Wait until the page stops changing (no DOM mutations for quietMs, document loaded),
+   * bounded by maxMs, so the screenshot and element list show the result of the last action
+   * instead of a half-rendered transition.
+   */
+  function waitForPageSettle({ quietMs = 350, maxMs = 2500 } = {}) {
+    if (document.visibilityState === 'hidden') {
+      // Hidden tabs throttle chained timers (down to once per minute after a while):
+      // use one non-nested timer instead of polling.
+      return new Promise((resolve) => setTimeout(resolve, quietMs));
+    }
+    return new Promise((resolve) => {
+      const started = Date.now();
+      let lastChange = Date.now();
+      let observer = null;
+      try {
+        observer = new MutationObserver(() => {
+          lastChange = Date.now();
+        });
+        observer.observe(document.documentElement, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          characterData: true
+        });
+      } catch {
+        observer = null;
+      }
+      const finish = () => {
+        observer?.disconnect();
+        resolve();
+      };
+      const tick = () => {
+        const now = Date.now();
+        if (now - started >= maxMs) return finish();
+        if (document.readyState === 'complete' && now - lastChange >= quietMs) return finish();
+        setTimeout(tick, 80);
+      };
+      setTimeout(tick, 80);
+    });
+  }
+
+  function isFocusedElement(el) {
+    let active = document.activeElement;
+    for (let i = 0; i < 6 && active; i += 1) {
+      if (active === el) return true;
+      if ((active.tagName === 'IFRAME' || active.tagName === 'FRAME') && active.contentDocument) {
+        active = active.contentDocument.activeElement;
+      } else if (active.shadowRoot?.activeElement) {
+        active = active.shadowRoot.activeElement;
+      } else {
+        break;
+      }
+    }
+    return false;
+  }
+
   function captureSnapshot(options = {}) {
     clearActionOverlay();
     const maxElements = Number(options.maxElements) > 0 ? Number(options.maxElements) : 60;
@@ -462,6 +519,7 @@
         editable: el.isContentEditable || undefined,
         expanded,
         inFrame,
+        focused: isFocusedElement(el) || undefined,
         href,
         options: optionsList,
         rect: {
@@ -1104,13 +1162,13 @@
     }
 
     if (message.type === MSG.CAPTURE_SNAPSHOT) {
-      try {
-        const snapshot = captureSnapshot(message.options);
-        sendResponse({ ok: true, snapshot });
-      } catch (error) {
-        sendResponse({ ok: false, error: error?.message || String(error) });
-      }
-      return false;
+      waitForPageSettle(message.options?.settle)
+        .then(() => {
+          const snapshot = captureSnapshot(message.options);
+          sendResponse({ ok: true, snapshot });
+        })
+        .catch((error) => sendResponse({ ok: false, error: error?.message || String(error) }));
+      return true;
     }
 
     if (message.type === MSG.RESOLVE_ELEMENT_POINT) {

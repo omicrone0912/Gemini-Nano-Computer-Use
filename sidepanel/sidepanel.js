@@ -1210,10 +1210,12 @@ async function observeCurrentTab({ useVision, maxElements, maxImageWidth }) {
       } catch {
         previewDataUrl = viewerSnap.viewerImageDataUrl;
       }
-    } else if (useVision && tab.active) {
+    } else if (useVision) {
       const capRes = await chrome.runtime.sendMessage({
         type: MSG_TYPES.CAPTURE_TAB,
-        windowId: tab.windowId
+        windowId: tab.windowId,
+        tabId: tab.id,
+        allowCdp: els.trustedInputCheckbox ? Boolean(els.trustedInputCheckbox.checked) : true
       });
       if (capRes?.ok && capRes.dataUrl) {
         try {
@@ -1242,10 +1244,12 @@ async function observeCurrentTab({ useVision, maxElements, maxImageWidth }) {
     }
     snapshot = snapRes.snapshot;
 
-    if (useVision && tab.active) {
+    if (useVision) {
       const capRes = await chrome.runtime.sendMessage({
         type: MSG_TYPES.CAPTURE_TAB,
-        windowId: tab.windowId
+        windowId: tab.windowId,
+        tabId: tab.id,
+        allowCdp: els.trustedInputCheckbox ? Boolean(els.trustedInputCheckbox.checked) : true
       });
       if (capRes?.ok && capRes.dataUrl) {
         try {
@@ -1604,7 +1608,8 @@ function handleAgentEvent(event, { replaying = false } = {}) {
       const actionEl = card.querySelector('.step-action');
       const pill = card.querySelector('.step-pill');
 
-      thoughtEl.textContent = event.action.thought || '';
+      const observation = event.action.observation ? `【画面】${event.action.observation}　` : '';
+      thoughtEl.textContent = `${observation}${event.action.observation ? '【判断】' : ''}${event.action.thought || ''}`;
       thoughtEl.classList.remove('hidden');
 
       actionEl.textContent = event.summary || event.action.action;

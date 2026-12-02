@@ -8,6 +8,11 @@ export const ACTION_RESPONSE_SCHEMA = Object.freeze({
   type: 'object',
   additionalProperties: false,
   properties: {
+    observation: {
+      type: 'string',
+      description:
+        'スクリーンショットで確認した現在の画面の状態（表示中のページ・ポップアップ・エラー・直前の操作の結果）を80文字以内で（日本語）'
+    },
     thought: {
       type: 'string',
       description: '現在の画面状況の認識と、次にこの操作を選ぶ簡潔な理由（日本語）'
@@ -75,7 +80,8 @@ export const ACTION_RESPONSE_SCHEMA = Object.freeze({
       description: 'done または ask_user 時にユーザーへ伝えるメッセージ'
     }
   },
-  required: ['thought', 'action']
+  // observation first: the model must describe what it sees before choosing the action
+  required: ['observation', 'thought', 'action']
 });
 
 const ACTION_ALIASES = Object.freeze({
@@ -675,6 +681,11 @@ export function parseActionResponse(rawText, { elements = null } = {}) {
     thought,
     action: normalizedAction
   };
+
+  const observationRaw = parsed.observation ?? parsed.screen ?? parsed.screen_state ?? parsed.observe;
+  if (typeof observationRaw === 'string' && observationRaw.trim()) {
+    action.observation = observationRaw.trim().slice(0, 300);
+  }
 
   let elementId =
     normalizedAction === 'drag' ? pickFromKeys(parsed, DRAG_SOURCE_KEYS) : pickElementId(parsed);

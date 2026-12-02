@@ -193,6 +193,11 @@ async function ensureContentScript(tabId) {
     };
   }
 
+  if (tab?.status === 'loading' && !cdpSessions.getDialog(tabId)) {
+    // Observe the finished page, not a half-loaded one
+    await waitForTabComplete(tabId, 8000);
+  }
+
   try {
     const pingRes = await chrome.tabs.sendMessage(tabId, { type: MSG_TYPES.PING });
     if (pingRes?.ok) {
@@ -229,6 +234,40 @@ async function captureTabImage(windowId) {
   } catch (error) {
     return { ok: false, error: error?.message || String(error) };
   }
+}
+
+/**
+ * Screenshot for the model. captureVisibleTab only sees the window's active tab, so a
+ * background work tab (default in background execution) previously got no image at all.
+ * Inactive tabs are captured through CDP Page.captureScreenshot, which renders hidden tabs.
+ */
+async function captureTabScreenshot(tab, { allowCdp = true } = {}) {
+  if (!tab?.id) return { ok: false, error: 'タブが見つかりません。' };
+  if (tab.active) {
+    const visible = await captureTabImage(tab.windowId);
+    if (visible.ok) return { ...visible, via: 'visible_tab' };
+  }
+  if (!allowCdp || isRestrictedUrl(tab.url)) {
+    return { ok: false, error: '非アクティブなタブのスクリーンショットを取得できません。' };
+  }
+  if (cdpSessions.getDialog(tab.id)) {
+    return { ok: false, error: 'ダイアログ表示中のためスクリーンショットを取得できません。' };
+  }
+  try {
+    let timer;
+    const shot = await Promise.race([
+      cdpSessions.send(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 80 }),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), 6000);
+      })
+    ]).finally(() => clearTimeout(timer));
+    if (shot?.data) {
+      return { ok: true, dataUrl: `data:image/jpeg;base64,${shot.data}`, via: 'cdp' };
+    }
+  } catch (error) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+  return { ok: false, error: 'スクリーンショットの取得がタイムアウトしました。' };
 }
 
 async function navigateTab(tabId, url) {
@@ -799,8 +838,8 @@ async function observeWorkspaceTab({ useVision, maxElements, maxImageWidth }) {
           maxImageWidth
         };
       }
-    } else if (useVision && tab.active) {
-      const capRes = await captureTabImage(tab.windowId);
+    } else if (useVision) {
+      const capRes = await captureTabScreenshot(tab, { allowCdp: bgState.settings.trustedInput !== false });
       if (capRes?.ok && capRes.dataUrl) {
         image = { rawScreenshotDataUrl: capRes.dataUrl, snapshot, maxImageWidth };
         previewDataUrl = capRes.dataUrl;
@@ -822,9 +861,9 @@ async function observeWorkspaceTab({ useVision, maxElements, maxImageWidth }) {
       throw new Error(snapRes?.error || 'ページ状態の取得に失敗しました。');
     }
     snapshot = snapRes.snapshot;
-    // Capture visible tab ONLY when target tab is active so background tasks never capture the user's active tab
-    if (useVision && tab.active) {
-      const capRes = await captureTabImage(tab.windowId);
+    // Background work tabs are captured via CDP (never the user's own active tab)
+    if (useVision) {
+      const capRes = await captureTabScreenshot(tab, { allowCdp: bgState.settings.trustedInput !== false });
       if (capRes?.ok && capRes.dataUrl) {
         image = { rawScreenshotDataUrl: capRes.dataUrl, snapshot, maxImageWidth };
         previewDataUrl = capRes.dataUrl;
@@ -1176,7 +1215,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           break;
         }
         case MSG_TYPES.CAPTURE_TAB: {
-          const result = await captureTabImage(message.windowId);
+          const targetTab =
+            typeof message.tabId === 'number' ? await chrome.tabs.get(message.tabId).catch(() => null) : null;
+          const result = targetTab
+            ? await captureTabScreenshot(targetTab, { allowCdp: message.allowCdp !== false })
+            : await captureTabImage(message.windowId);
           sendResponse(result);
           break;
         }

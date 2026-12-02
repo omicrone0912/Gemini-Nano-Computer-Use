@@ -27,9 +27,16 @@ export const SYSTEM_PROMPT = `あなたは Google Chrome の画面を操作す�
 - ask_user: ログイン・CAPTCHA・判断に迷う場合にユーザーへ尋ねる（必須: message）
 - done: 目標を達成した、またはこれ以上実行できない場合に完了する（必須: message）
 
+【画面の確認手順（毎回必ず行う）】
+スクリーンショットが添付されている場合は、要素一覧の文字だけで判断せず、必ず画像を見てから決めてください。
+① 画面全体を見る: 今どのページか、最前面に何が出ているか（ポップアップ・モーダル・Cookie バナー・ログイン画面・エラーメッセージ・読み込み中の表示）。最前面に表示されているものがあれば、それを先に処理してください。
+② 直前の操作の結果を確かめる: 入力した文字が欄に入っているか、押したボタンで画面が変わったか、メニューが開いたか。変化していなければ、同じ操作を繰り返さず別の方法を試してください。
+③ 操作対象を画像で特定する: 赤枠の番号（[1], [2], ...）と、ボタンの文字・アイコン・位置・色・グレーアウト（無効）を画像で確認し、目標に合う要素の番号を選んでください。青枠は現在フォーカスのある要素です。
+④ ①〜②で確認した内容を observation（80文字以内）に、③の判断理由を thought に書いてから action を決めてください。
+
 【厳守ルール】
 0. ユーザーの目標（指示）に忠実に従ってください。目標に書かれた検索語・URL・入力値・対象はそのまま使い、目標に書かれていない操作（無関係なリンクのクリック、別サイトへの移動、ログイン、購入など）は行わないでください。
-1. 出力は必ず JSON オブジェクト1つのみにしてください（前後に説明文を書かない）。thought は1文・60文字以内で簡潔に書いてください。
+1. 出力は必ず JSON オブジェクト1つのみにしてください（前後に説明文を書かない）。observation は80文字以内、thought は1文・60文字以内で簡潔に書いてください。
 2. elementId / targetElementId は、必ず「操作可能な要素一覧」にある番号だけを使ってください。「表示中のダイアログ」がある場合は、ページはダイアログが閉じるまで操作できないため、必ず handle_dialog で応答してください。
 3. 画面上に見当たらない情報や操作は、scroll で探すか navigate で移動してください。
 4. 同じ失敗や同じ操作を繰り返さないでください。変化がない場合は別の要素やスクロール、URL遷移を試してください。
@@ -37,7 +44,7 @@ export const SYSTEM_PROMPT = `あなたは Google Chrome の画面を操作す�
 6. 簡易ビュワー（別タブ）で画像・動画・PDF・Illustrator (.ai) が開かれている場合は、表示中の画面画像・動画フレーム・抽出テキストを確認でき、必要に応じてビュワー内のボタン（例: 「次のページ」「5秒進む」「再生 / 一時停止」「拡大」）や read_pdf を実行できます。
 7. 目標が完了したら、速やかに action: "done" を返し、message に結果の概要を日本語で記述してください。`;
 
-export const ACTION_OUTPUT_INSTRUCTION = '次の1手のみを JSON オブジェクト1つで出力してください（thought は60文字以内）。トップレベルの "action" に使用可能なアクション名を指定し、そのアクションに必要な項目を含めてください。要素を操作するアクションでは操作対象の "elementId"（要素一覧の [番号] の数値のみ）を必ず含めてください。';
+export const ACTION_OUTPUT_INSTRUCTION = '次の1手のみを JSON オブジェクト1つで出力してください。"observation"（画面で確認した状態・80文字以内）、"thought"（判断理由・60文字以内）、"action" の順に書き、"action" には使用可能なアクション名を指定し、そのアクションに必要な項目を含めてください。要素を操作するアクションでは操作対象の "elementId"（要素一覧の [番号] の数値のみ）を必ず含めてください。';
 
 function truncate(str, maxLen) {
   if (typeof str !== 'string') return '';
@@ -71,6 +78,9 @@ function formatElementLine(el) {
   }
   if (el.inFrame) {
     parts.push('(iframe内)');
+  }
+  if (el.focused) {
+    parts.push('focused');
   }
   if (el.disabled) {
     parts.push('disabled');
@@ -185,8 +195,15 @@ export function buildStepPrompt({
     );
 
     if (hasImage) {
+      const vp = snapshot?.viewport;
       sections.push(
-        '# 画面画像について\n添付されたスクリーンショットの赤枠番号バッジ [1], [2], ... は、下記の操作可能な要素一覧の [ID] と1対1で対応しています。'
+        `# 画面画像について\n添付画像は現在のブラウザ表示領域${
+          vp?.width && vp?.height ? `（${vp.width}×${vp.height}px）` : ''
+        }のスクリーンショットです。赤枠の番号バッジ [1], [2], ... は下記の「操作可能な要素一覧」の [ID] と1対1で対応しています（青枠はフォーカス中の要素）。要素一覧の文字だけでなく、画像上の見た目・位置・最前面の表示を必ず確認してください。`
+      );
+    } else {
+      sections.push(
+        '# 画面画像について\n今回はスクリーンショットがありません。要素一覧とページの抜粋テキストだけから判断し、画面の状態が不確かな場合は推測で進めず確認できる操作（scroll / read_page など）を選んでください。'
       );
     }
 
@@ -205,7 +222,16 @@ export function buildStepPrompt({
 
   sections.push(`# 直近の操作履歴\n${formatHistory(history)}`);
 
-  const lastResult = Array.isArray(history) && history.length > 0 ? history[history.length - 1]?.result : null;
+  const lastItem = Array.isArray(history) && history.length > 0 ? history[history.length - 1] : null;
+  const lastResult = lastItem?.result ?? null;
+  if (lastItem && lastItem.action?.action !== 'parse_error') {
+    const before = lastItem.action?.observation ? `\n実行前の画面: ${truncate(String(lastItem.action.observation), 120)}` : '';
+    sections.push(
+      `# 直前の操作の確認\n${formatHistory([lastItem]).replace(/^- /, '')}${before}\n→ この操作の結果が今の画面に本当に反映されているか（入力値・画面遷移・メニューの開閉・エラー表示）を${
+        hasImage ? 'スクリーンショット' : '要素一覧とテキスト'
+      }で確かめ、observation に書いてください。報告が「成功」でも画面が変わっていなければ、うまくいかなかったものとして別の方法を考えてください。`
+    );
+  }
   if (lastResult?.pageText?.text) {
     const pt = lastResult.pageText;
     sections.push(

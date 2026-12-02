@@ -27,7 +27,7 @@ test('buildStepPrompt includes formatted elements, masked password, and image hi
 
   assert.match(prompt, /# 進行状況\nステップ 2/);
   assert.doesNotMatch(prompt, /ステップ 2 \/ \d+/);
-  assert.match(prompt, /赤枠番号バッジ/);
+  assert.match(prompt, /赤枠の番号バッジ/);
   assert.match(prompt, /\[1\] input type=text "検索" value="AI"/);
   assert.match(prompt, /\[2\] input type=password "PW" value="\*\*\*"/);
   assert.match(prompt, /同じ操作を繰り返さないでください/);
@@ -154,4 +154,43 @@ test('buildStepPrompt shows open dialogs, read_page text and element states', ()
   for (const name of ['double_click', 'right_click', 'hover', 'drag', 'reload', 'read_page', 'find_text', 'handle_dialog']) {
     assert.match(SYSTEM_PROMPT, new RegExp(`- ${name}:`));
   }
+});
+
+test('buildStepPrompt asks the model to verify the previous action on the screenshot', () => {
+  const base = {
+    goal: '東京の天気を検索する',
+    snapshot: {
+      url: 'https://example.com',
+      title: 'x',
+      viewport: { width: 1280, height: 720 },
+      elements: [{ id: 3, tag: 'input', inputType: 'search', label: '検索', focused: true }]
+    },
+    history: [
+      {
+        step: 1,
+        action: { action: 'type', elementId: 3, text: '東京 天気', observation: 'トップページで検索欄が空' },
+        result: { ok: true }
+      }
+    ]
+  };
+  const withImage = buildStepPrompt({ ...base, hasImage: true });
+  assert.match(withImage, /（1280×720px）のスクリーンショット/);
+  assert.match(withImage, /# 直前の操作の確認\nStep 1: type #3 text="東京 天気" -> 成功\n実行前の画面: トップページで検索欄が空\n→ この操作の結果が今の画面に本当に反映されているか[\s\S]*スクリーンショットで確かめ/);
+  assert.match(withImage, /\[3\] input type=search "検索" focused/);
+
+  const noImage = buildStepPrompt({ ...base, hasImage: false });
+  assert.match(noImage, /今回はスクリーンショットがありません/);
+  assert.match(noImage, /要素一覧とテキストで確かめ/);
+
+  assert.match(SYSTEM_PROMPT, /【画面の確認手順（毎回必ず行う）】/);
+  assert.match(SYSTEM_PROMPT, /最前面/);
+});
+
+test('buildStepPrompt does not ask to verify a failed parse step', () => {
+  const prompt = buildStepPrompt({
+    goal: 'x',
+    snapshot: { url: 'https://example.com', title: 'x', elements: [] },
+    history: [{ step: 1, action: { action: 'parse_error', thought: 'bad json' }, result: { ok: false, error: 'bad json' } }]
+  });
+  assert.doesNotMatch(prompt, /# 直前の操作の確認/);
 });

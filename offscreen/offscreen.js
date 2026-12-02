@@ -112,7 +112,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
               const annotated = await annotateScreenshot(
                 message.rawScreenshotDataUrl,
                 message.snapshot,
-                message.maxImageWidth || 768
+                message.maxImageWidth || 1024
               );
               image = annotated.blob;
               previewDataUrl = annotated.previewDataUrl;

@@ -106,6 +106,7 @@ const els = {
   allowBackgroundCheckbox: document.getElementById('allowBackgroundCheckbox'),
   allowMultiTabCheckbox: document.getElementById('allowMultiTabCheckbox'),
   useBuiltInViewerCheckbox: document.getElementById('useBuiltInViewerCheckbox'),
+  trustedInputCheckbox: document.getElementById('trustedInputCheckbox'),
   redetectDeviceBtn: document.getElementById('redetectDeviceBtn'),
   detectedDevicesList: document.getElementById('detectedDevicesList'),
   inferenceEngineSelect: document.getElementById('inferenceEngineSelect'),
@@ -252,7 +253,8 @@ function updateAdvancedSettingsBadge() {
     els.useVisionCheckbox?.checked,
     els.allowBackgroundCheckbox?.checked,
     els.allowMultiTabCheckbox?.checked,
-    els.useBuiltInViewerCheckbox?.checked
+    els.useBuiltInViewerCheckbox?.checked,
+    els.trustedInputCheckbox?.checked
   ];
   const onCount = flags.filter(Boolean).length;
   els.advancedSettingsBadge.textContent = onCount === flags.length ? 'すべてON' : `${onCount}/${flags.length} ON`;
@@ -424,6 +426,7 @@ async function loadSettings() {
     els.allowBackgroundCheckbox.checked = saved.allowBackgroundExecution !== false;
     els.allowMultiTabCheckbox.checked = saved.allowMultiTab !== false;
     els.useBuiltInViewerCheckbox.checked = saved.useBuiltInViewer !== false;
+    if (els.trustedInputCheckbox) els.trustedInputCheckbox.checked = saved.trustedInput !== false;
     els.useQwenFallbackCheckbox.checked = Boolean(saved.useQwenFallback);
     els.qwenModeSelect.value =
       saved.qwenUsageMode === QWEN_USAGE_MODES.ALWAYS ? QWEN_USAGE_MODES.ALWAYS : QWEN_USAGE_MODES.FALLBACK;
@@ -479,6 +482,7 @@ function collectSettings() {
     allowBackgroundExecution: Boolean(els.allowBackgroundCheckbox.checked),
     allowMultiTab: Boolean(els.allowMultiTabCheckbox.checked),
     useBuiltInViewer: Boolean(els.useBuiltInViewerCheckbox.checked),
+    trustedInput: els.trustedInputCheckbox ? Boolean(els.trustedInputCheckbox.checked) : true,
     useQwenFallback: Boolean(els.useQwenFallbackCheckbox.checked),
     qwenUsageMode:
       els.qwenModeSelect.value === QWEN_USAGE_MODES.ALWAYS ? QWEN_USAGE_MODES.ALWAYS : QWEN_USAGE_MODES.FALLBACK,
@@ -1155,6 +1159,21 @@ function renderWorkspaceBar(workspace) {
 
 async function observeCurrentTab({ useVision, maxElements, maxImageWidth }) {
   const { tab, workspaceContext } = await getTargetTab();
+  // A JavaScript dialog blocks the page (content script messages would hang): report it instead.
+  const dialogRes = await chrome.runtime
+    .sendMessage({ type: MSG_TYPES.GET_PAGE_DIALOG, tabId: tab.id, tab: { url: tab.url, title: tab.title } })
+    .catch(() => null);
+  if (dialogRes?.dialog && dialogRes.snapshot) {
+    return {
+      tab,
+      snapshot: dialogRes.snapshot,
+      image: null,
+      previewDataUrl: null,
+      pdfContext: getLoadedPdfContext(),
+      workspaceContext,
+      playbookContext: loadedPlaybook
+    };
+  }
   const ensureRes = await chrome.runtime.sendMessage({
     type: MSG_TYPES.ENSURE_CONTENT_SCRIPT,
     tabId: tab.id
@@ -1430,9 +1449,12 @@ async function executeTabAction(action) {
           action
         });
       }
-      return chrome.tabs.sendMessage(tab.id, {
-        type: MSG_TYPES.EXECUTE_DOM_ACTION,
-        action: action.action === 'click' ? { ...action, useBuiltInViewer: useViewer } : action
+      return chrome.runtime.sendMessage({
+        type: MSG_TYPES.EXECUTE_PAGE_ACTION,
+        tabId: tab.id,
+        action,
+        trusted: els.trustedInputCheckbox ? Boolean(els.trustedInputCheckbox.checked) : true,
+        useViewer
       });
   }
 }
@@ -1695,6 +1717,7 @@ function setRunningUi(isRunning) {
   els.allowBackgroundCheckbox.disabled = isRunning;
   els.allowMultiTabCheckbox.disabled = isRunning;
   els.useBuiltInViewerCheckbox.disabled = isRunning;
+  if (els.trustedInputCheckbox) els.trustedInputCheckbox.disabled = isRunning;
   els.useQwenFallbackCheckbox.disabled = isRunning;
   els.qwenModeSelect.disabled = isRunning;
   els.qwenModelSelect.disabled = isRunning;
@@ -1920,6 +1943,7 @@ els.useVisionCheckbox.addEventListener('change', saveSettings);
 els.allowBackgroundCheckbox.addEventListener('change', saveSettings);
 els.allowMultiTabCheckbox.addEventListener('change', saveSettings);
 els.useBuiltInViewerCheckbox.addEventListener('change', saveSettings);
+els.trustedInputCheckbox?.addEventListener('change', saveSettings);
 
 els.useQwenFallbackCheckbox.addEventListener('change', async () => {
   await saveSettings();

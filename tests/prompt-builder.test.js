@@ -130,3 +130,28 @@ test('buildStepPrompt restates the user goal in the final instruction section', 
   assert.match(lastSection, /目標に書かれていない操作はせず/);
   assert.match(SYSTEM_PROMPT, /ユーザーの目標（指示）に忠実に従って/);
 });
+
+test('buildStepPrompt shows open dialogs, read_page text and element states', () => {
+  const prompt = buildStepPrompt({
+    goal: '設定を保存する',
+    snapshot: {
+      url: 'https://example.com',
+      title: 'x',
+      elements: [{ id: 1, tag: 'button', label: 'メニュー', expanded: false, inFrame: true }],
+      dialog: { type: 'confirm', message: '変更を保存しますか？' }
+    },
+    history: [
+      {
+        step: 1,
+        action: { action: 'read_page', page: 1 },
+        result: { ok: true, promptNote: '本文 1/3', pageText: { page: 1, total: 3, text: '本文テキスト' } }
+      }
+    ]
+  });
+  assert.match(prompt, /# 表示中のダイアログ\n種類: 確認 \(OK \/ キャンセル\)\nメッセージ: 変更を保存しますか？/);
+  assert.match(prompt, /# read_page で読み取ったページ本文 \(1 \/ 3\)\n本文テキスト\n（続きは read_page で page: 2 を指定）/);
+  assert.match(prompt, /\[1\] button "メニュー" collapsed \(iframe内\)/);
+  for (const name of ['double_click', 'right_click', 'hover', 'drag', 'reload', 'read_page', 'find_text', 'handle_dialog']) {
+    assert.match(SYSTEM_PROMPT, new RegExp(`- ${name}:`));
+  }
+});

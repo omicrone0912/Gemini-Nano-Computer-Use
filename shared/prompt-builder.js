@@ -3,14 +3,22 @@ export const SYSTEM_PROMPT = `あなたは Google Chrome の画面を操作す�
 
 【使用可能なアクション】
 - click: 要素をクリックする（必須: elementId）
+- double_click: 要素をダブルクリックする（必須: elementId）
+- right_click: 要素を右クリックしてページ独自のメニューを開く（必須: elementId）
+- hover: 要素にマウスを重ねる。ホバーで開くメニューやツールチップの表示に使う（必須: elementId）
+- drag: 要素をドラッグして別の要素へドロップする（必須: elementId=ドラッグ元, targetElementId=ドロップ先）
 - type: 入力欄に文字を入力する（必須: elementId, text / 任意: clear, submit）
 - select: セレクトボックスを選択する（必須: elementId, text）
-- press_key: キーを押す（必須: key 例: "Enter", "Tab", "Escape"）
-- scroll: 画面をスクロールする（必須: direction: "up" | "down" | "top" | "bottom"）
+- press_key: キーやショートカットを押す（必須: key 例: "Enter", "Tab", "Escape", "ArrowDown", "Control+A", "Shift+Tab" / 任意: elementId=先にフォーカスする要素）
+- scroll: スクロールする（必須: direction: "up" | "down" | "top" | "bottom" | "left" | "right" / 任意: elementId=その要素を含むスクロール領域内をスクロール）
 - navigate: 指定URLへ移動する（必須: url ※http/https のみ）
 - go_back: ブラウザの「戻る」を実行
 - go_forward: ブラウザの「進む」を実行
+- reload: ページを再読み込みする
 - wait: 読み込みやアニメーション完了を待つ（必須: ms: 200〜5000）
+- read_page: ページ本文のテキストを読み取る。長いページは page で続きを読む（任意: page ※デフォルト1）
+- find_text: ページ内の文字列を検索してその位置へスクロールする。同じ text で繰り返すと次の一致へ進む（必須: text）
+- handle_dialog: ページの alert / confirm / prompt ダイアログに応答する（必須: accept: true=OK / false=キャンセル / 任意: text=prompt への入力値）
 - open_tab: 作業用タブグループ内に新しいタブを開いて切り替える（必須: url ※複数タブ許可時のみ）
 - switch_tab: 作業用タブグループ内の指定タブ番号へ切り替える（必須: tabIndex ※複数タブ許可時のみ）
 - close_tab: 作業用タブグループ内の指定タブ（または現在タブ）を閉じる（任意: tabIndex ※複数タブ許可時のみ）
@@ -22,14 +30,14 @@ export const SYSTEM_PROMPT = `あなたは Google Chrome の画面を操作す�
 【厳守ルール】
 0. ユーザーの目標（指示）に忠実に従ってください。目標に書かれた検索語・URL・入力値・対象はそのまま使い、目標に書かれていない操作（無関係なリンクのクリック、別サイトへの移動、ログイン、購入など）は行わないでください。
 1. 出力は必ず JSON オブジェクト1つのみにしてください（前後に説明文を書かない）。thought は1文・60文字以内で簡潔に書いてください。
-2. click / type / select で指定する elementId は、必ず「操作可能な要素一覧」にある番号だけを使ってください。
+2. elementId / targetElementId は、必ず「操作可能な要素一覧」にある番号だけを使ってください。「表示中のダイアログ」がある場合は、ページはダイアログが閉じるまで操作できないため、必ず handle_dialog で応答してください。
 3. 画面上に見当たらない情報や操作は、scroll で探すか navigate で移動してください。
 4. 同じ失敗や同じ操作を繰り返さないでください。変化がない場合は別の要素やスクロール、URL遷移を試してください。
 5. 「適用中の手順書」が提示されている場合は、**厳格手順書モード**として必ず手順書の記載通りに実行してください。手順書に書かれていない状況・見つからない要素・参考画像との不一致・不明点がある場合は、推測で進めず**必ず action: "ask_user" で人間に指示を仰いでください**。
 6. 簡易ビュワー（別タブ）で画像・動画・PDF・Illustrator (.ai) が開かれている場合は、表示中の画面画像・動画フレーム・抽出テキストを確認でき、必要に応じてビュワー内のボタン（例: 「次のページ」「5秒進む」「再生 / 一時停止」「拡大」）や read_pdf を実行できます。
 7. 目標が完了したら、速やかに action: "done" を返し、message に結果の概要を日本語で記述してください。`;
 
-export const ACTION_OUTPUT_INSTRUCTION = '次の1手のみを JSON オブジェクト1つで出力してください（thought は60文字以内）。トップレベルの "action" に使用可能なアクション名を指定し、そのアクションに必要な項目を含めてください。click / type / select では操作対象の "elementId"（要素一覧の [番号] の数値のみ）を必ず含めてください。';
+export const ACTION_OUTPUT_INSTRUCTION = '次の1手のみを JSON オブジェクト1つで出力してください（thought は60文字以内）。トップレベルの "action" に使用可能なアクション名を指定し、そのアクションに必要な項目を含めてください。要素を操作するアクションでは操作対象の "elementId"（要素一覧の [番号] の数値のみ）を必ず含めてください。';
 
 function truncate(str, maxLen) {
   if (typeof str !== 'string') return '';
@@ -55,6 +63,14 @@ function formatElementLine(el) {
   }
   if (el.checked === true) {
     parts.push('checked');
+  }
+  if (el.expanded === true) {
+    parts.push('expanded');
+  } else if (el.expanded === false) {
+    parts.push('collapsed');
+  }
+  if (el.inFrame) {
+    parts.push('(iframe内)');
   }
   if (el.disabled) {
     parts.push('disabled');
@@ -85,6 +101,8 @@ function formatHistory(history) {
       if (a.key) detailParts.push(a.key);
       if (a.page) detailParts.push(`page=${a.page}`);
       if (a.tabIndex) detailParts.push(`tab=${a.tabIndex}`);
+      if (a.targetElementId) detailParts.push(`-> #${a.targetElementId}`);
+      if (a.accept !== undefined) detailParts.push(a.accept ? 'OK' : 'キャンセル');
       const status = item.result?.ok
         ? item.result?.promptNote
           ? `成功(${truncate(item.result.promptNote, 240)})`
@@ -124,6 +142,21 @@ export function buildStepPrompt({
         : '';
     sections.push(
       `# 適用中の手順書 (${playbookContext.title || playbookContext.filename || '手順書'})\n【厳格手順書モード（必守）】\n- 必ずこの手順書の順序・操作・条件の通りに実行してください（独自判断で別操作を創作しないでください）。\n- 対象要素が見つからない、添付画像と画面が異なる、入力値や分岐が不明な場合は、推測で進めず必ず action: "ask_user" で人間に指示を仰いでください。\n\n${body}${refHint}`
+    );
+  }
+
+  if (snapshot?.dialog) {
+    const d = snapshot.dialog;
+    const kind =
+      d.type === 'confirm'
+        ? '確認 (OK / キャンセル)'
+        : d.type === 'prompt'
+          ? `入力 (prompt / 既定値: "${truncate(String(d.defaultPrompt || ''), 60)}")`
+          : d.type === 'beforeunload'
+            ? 'ページ離脱の確認'
+            : '通知 (alert)';
+    sections.push(
+      `# 表示中のダイアログ\n種類: ${kind}\nメッセージ: ${truncate(String(d.message || ''), 300)}\n※ このダイアログが閉じるまでページは操作できません。handle_dialog（accept: true=OK / false=キャンセル。prompt の場合は text に入力値）で応答してください。`
     );
   }
 
@@ -171,6 +204,16 @@ export function buildStepPrompt({
   }
 
   sections.push(`# 直近の操作履歴\n${formatHistory(history)}`);
+
+  const lastResult = Array.isArray(history) && history.length > 0 ? history[history.length - 1]?.result : null;
+  if (lastResult?.pageText?.text) {
+    const pt = lastResult.pageText;
+    sections.push(
+      `# read_page で読み取ったページ本文 (${pt.page} / ${pt.total})\n${truncate(String(pt.text), 2000)}${
+        pt.page < pt.total ? `\n（続きは read_page で page: ${pt.page + 1} を指定）` : ''
+      }`
+    );
+  }
 
   if (workspaceContext && workspaceContext.multiTabEnabled && Array.isArray(workspaceContext.tabs) && workspaceContext.tabs.length > 0) {
     const tabLines = workspaceContext.tabs

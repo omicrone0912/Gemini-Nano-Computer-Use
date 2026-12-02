@@ -70,3 +70,17 @@ test('assessActionRisk enforces allowMultiTab and validates open_tab URL', () =>
   );
   assert.equal(badScheme.level, 'blocked');
 });
+
+test('assessActionRisk asks for confirmation before accepting sensitive or leave-page dialogs', async () => {
+  const { assessActionRisk: assess } = await import('../shared/safety.js');
+  const confirmSnap = { elements: [], dialog: { type: 'confirm', message: 'このデータを削除しますか？' } };
+  assert.equal(assess({ action: 'handle_dialog', accept: true }, confirmSnap).level, 'confirm');
+  assert.equal(assess({ action: 'handle_dialog', accept: false }, confirmSnap).level, 'safe');
+  assert.equal(assess({ action: 'handle_dialog', accept: true }, { elements: [], dialog: { type: 'alert', message: '削除しました' } }).level, 'safe');
+  assert.equal(assess({ action: 'handle_dialog', accept: true }, { elements: [], dialog: { type: 'beforeunload', message: '' } }).level, 'confirm');
+
+  const snap = { elements: [{ id: 1, tag: 'button', label: '注文を確定する' }, { id: 2, tag: 'input', label: '注文メモ' }] };
+  assert.equal(assess({ action: 'double_click', elementId: 1 }, snap).level, 'confirm');
+  assert.equal(assess({ action: 'press_key', key: 'Enter', elementId: 2 }, snap).level, 'confirm');
+  assert.equal(assess({ action: 'hover', elementId: 1 }, snap).level, 'safe');
+});

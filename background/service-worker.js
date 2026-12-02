@@ -1,4 +1,5 @@
 import { AgentController } from '../shared/agent-controller.js';
+import { createCdpSessionManager, createPageActionExecutor, describeDialog } from '../shared/browser-input.js';
 import { DEFAULT_SETTINGS, MSG_TYPES, QWEN_USAGE_MODES } from '../shared/constants.js';
 import {
   classifyViewerMedia,
@@ -28,6 +29,12 @@ import { saveViewerMedia } from '../shared/viewer-storage.js';
 import { compileWorkflowToPlaybook, validateWorkflowPreset } from '../shared/workflow-flow.js';
 
 const workspace = new TabWorkspaceManager(chrome);
+
+// Trusted input (CDP) sessions: attached lazily per tab and detached after 30s idle so the
+// "debugging this browser" bar only shows while the agent is actually operating the page.
+const cdpSessions = createCdpSessionManager({ debuggerApi: chrome.debugger, idleMs: 30000 });
+chrome.debugger?.onEvent?.addListener((source, method, params) => cdpSessions.handleEvent(source, method, params));
+chrome.debugger?.onDetach?.addListener((source, reason) => cdpSessions.handleDetach(source, reason));
 let creatingOffscreen = null;
 let bgController = null;
 let pendingConfirmResolver = null;
@@ -256,14 +263,8 @@ async function printTabToPdf(tabId, requestedFilename = '', saveAs = false) {
     };
   }
 
-  const target = { tabId };
-  let attached = false;
-
   try {
-    await chrome.debugger.attach(target, '1.3');
-    attached = true;
-
-    const pdfResult = await chrome.debugger.sendCommand(target, 'Page.printToPDF', {
+    const pdfResult = await cdpSessions.send(tabId, 'Page.printToPDF', {
       printBackground: true,
       preferCSSPageSize: true,
       displayHeaderFooter: false
@@ -298,14 +299,6 @@ async function printTabToPdf(tabId, requestedFilename = '', saveAs = false) {
       };
     }
     return { ok: false, error: rawMsg };
-  } finally {
-    if (attached) {
-      try {
-        await chrome.debugger.detach(target);
-      } catch {
-        // Ignore if already detached
-      }
-    }
   }
 }
 
@@ -713,10 +706,64 @@ function createOffscreenNanoAdapter(defaultInit = {}) {
   });
 }
 
+/** Snapshot shown to the model while a JavaScript dialog blocks the page (content script cannot run). */
+function buildDialogSnapshot(tab, dialog) {
+  return {
+    restricted: false,
+    url: tab?.url || dialog?.url || '',
+    title: tab?.title || '',
+    elements: [],
+    dialog,
+    textExcerpt: `ページにダイアログ ${describeDialog(dialog)} が表示されています。`
+  };
+}
+
+/**
+ * Content-script messages never resolve while a page dialog (alert/confirm) blocks the page,
+ * e.g. after a synthetic DOM click without CDP. Fail the step instead of hanging the run.
+ */
+function sendToContentWithTimeout(tabId, message, timeoutMs = 20000) {
+  let timer;
+  return Promise.race([
+    chrome.tabs.sendMessage(tabId, message),
+    new Promise((resolve) => {
+      timer = setTimeout(
+        () =>
+          resolve({
+            ok: false,
+            error: 'ページが応答しません（ダイアログ表示中や処理中の可能性があります）。'
+          }),
+        timeoutMs
+      );
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
+const pageActions = createPageActionExecutor({
+  cdp: cdpSessions,
+  sendToContent: (tabId, message) => sendToContentWithTimeout(tabId, message),
+  reloadTab: (tabId) => chrome.tabs.reload(tabId),
+  waitForLoad: (tabId, ms) => waitForTabComplete(tabId, ms),
+  msg: MSG_TYPES
+});
+
 async function observeWorkspaceTab({ useVision, maxElements, maxImageWidth }) {
   const tab = await workspace.getCurrentTab();
   if (!tab?.id) {
     throw new Error('作業グループ内に操作可能なタブが見つかりません。');
+  }
+
+  const pendingDialog = cdpSessions.getDialog(tab.id);
+  if (pendingDialog) {
+    return {
+      tab,
+      snapshot: buildDialogSnapshot(tab, pendingDialog),
+      image: null,
+      previewDataUrl: null,
+      pdfContext: getBgPdfContext(),
+      workspaceContext: await workspace.getWorkspaceContext(),
+      playbookContext: bgState.loadedPlaybook
+    };
   }
 
   const ensureRes = await ensureContentScript(tab.id);
@@ -767,7 +814,7 @@ async function observeWorkspaceTab({ useVision, maxElements, maxImageWidth }) {
       elements: []
     };
   } else {
-    const snapRes = await chrome.tabs.sendMessage(tab.id, {
+    const snapRes = await sendToContentWithTimeout(tab.id, {
       type: MSG_TYPES.CAPTURE_SNAPSHOT,
       options: { maxElements }
     });
@@ -934,9 +981,9 @@ async function executeWorkspaceAction(action) {
           action
         });
       }
-      return chrome.tabs.sendMessage(tab.id, {
-        type: MSG_TYPES.EXECUTE_DOM_ACTION,
-        action: action.action === 'click' ? { ...action, useBuiltInViewer: useViewer } : action
+      return pageActions.execute(tab.id, action, {
+        trusted: bgState.settings.trustedInput !== false,
+        useViewer
       });
   }
 }
@@ -1146,6 +1193,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         case MSG_TYPES.HISTORY_FORWARD: {
           const result = await historyStep(message.tabId, 'forward');
           sendResponse(result);
+          break;
+        }
+        case MSG_TYPES.EXECUTE_PAGE_ACTION: {
+          const result = await pageActions.execute(message.tabId, message.action, {
+            trusted: message.trusted !== false,
+            useViewer: message.useViewer !== false
+          });
+          sendResponse(result);
+          break;
+        }
+        case MSG_TYPES.GET_PAGE_DIALOG: {
+          const dialog = cdpSessions.getDialog(message.tabId);
+          sendResponse({ ok: true, dialog, snapshot: dialog ? buildDialogSnapshot(message.tab || null, dialog) : null });
           break;
         }
         case MSG_TYPES.PRINT_TAB_TO_PDF: {

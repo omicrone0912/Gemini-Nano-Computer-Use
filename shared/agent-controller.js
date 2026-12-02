@@ -92,14 +92,30 @@ function summarizeAction(action) {
   switch (action.action) {
     case 'click':
       return `要素 #${action.elementId} をクリック`;
+    case 'double_click':
+      return `要素 #${action.elementId} をダブルクリック`;
+    case 'right_click':
+      return `要素 #${action.elementId} を右クリック`;
+    case 'hover':
+      return `要素 #${action.elementId} にマウスを重ねる`;
+    case 'drag':
+      return `要素 #${action.elementId} を要素 #${action.targetElementId} へドラッグ＆ドロップ`;
+    case 'reload':
+      return 'ページを再読み込み';
+    case 'read_page':
+      return `ページ本文を読み取り (${action.page || 1})`;
+    case 'find_text':
+      return `ページ内で "${action.text}" を検索`;
+    case 'handle_dialog':
+      return `ダイアログに ${action.accept === false ? 'キャンセル' : 'OK'} で応答${action.text ? ` (入力: ${action.text})` : ''}`;
     case 'type':
       return `要素 #${action.elementId} に "${action.text}" を入力`;
     case 'select':
       return `要素 #${action.elementId} で "${action.text}" を選択`;
     case 'press_key':
-      return `キー "${action.key}" を押下`;
+      return `キー "${action.key}" を押下${action.elementId ? ` (要素 #${action.elementId})` : ''}`;
     case 'scroll':
-      return `画面を ${action.direction} へスクロール`;
+      return `${action.elementId ? `要素 #${action.elementId} の領域` : '画面'}を ${action.direction} へスクロール`;
     case 'navigate':
       return `${action.url} へ移動`;
     case 'go_back':

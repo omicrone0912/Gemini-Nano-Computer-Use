@@ -8,6 +8,9 @@
     PING: 'NANO_CU_PING',
     CAPTURE_SNAPSHOT: 'NANO_CU_CAPTURE_SNAPSHOT',
     EXECUTE_DOM_ACTION: 'NANO_CU_EXECUTE_DOM_ACTION',
+    RESOLVE_ELEMENT_POINT: 'NANO_CU_RESOLVE_ELEMENT_POINT',
+    PREPARE_TYPE: 'NANO_CU_PREPARE_TYPE',
+    FOCUS_ELEMENT: 'NANO_CU_FOCUS_ELEMENT',
     OPEN_MEDIA_IN_VIEWER: 'NANO_CU_OPEN_MEDIA_IN_VIEWER'
   };
 
@@ -118,6 +121,8 @@
     '[role="link"]',
     '[role="tab"]',
     '[role="menuitem"]',
+    '[role="menuitemcheckbox"]',
+    '[role="menuitemradio"]',
     '[role="option"]',
     '[role="checkbox"]',
     '[role="radio"]',
@@ -125,6 +130,12 @@
     '[role="textbox"]',
     '[role="combobox"]',
     '[role="searchbox"]',
+    '[role="treeitem"]',
+    '[role="slider"]',
+    '[role="spinbutton"]',
+    '[aria-haspopup]:not([aria-haspopup="false"])',
+    '[tabindex="0"]',
+    '[draggable="true"]',
     '[contenteditable="true"]',
     '[contenteditable=""]',
     '[onclick]'
@@ -195,11 +206,46 @@
     overlayTimer = setTimeout(clearActionOverlay, 950);
   }
 
+  function viewOf(el) {
+    return el?.ownerDocument?.defaultView || window;
+  }
+
+  /** Offset of an element's (same-origin) iframe chain relative to the top-level viewport. */
+  function getFrameOffset(el) {
+    let x = 0;
+    let y = 0;
+    let win = viewOf(el);
+    while (win && win !== window) {
+      const frameEl = win.frameElement;
+      if (!frameEl) break;
+      const r = frameEl.getBoundingClientRect();
+      x += r.left + (frameEl.clientLeft || 0);
+      y += r.top + (frameEl.clientTop || 0);
+      win = viewOf(frameEl);
+    }
+    return { x, y };
+  }
+
+  /** Bounding rect in top-level viewport coordinates (iframe offsets applied). */
+  function getTopRect(el) {
+    const r = el.getBoundingClientRect();
+    const off = getFrameOffset(el);
+    return {
+      left: r.left + off.x,
+      top: r.top + off.y,
+      right: r.right + off.x,
+      bottom: r.bottom + off.y,
+      width: r.width,
+      height: r.height
+    };
+  }
+
   function isElementVisible(el) {
     if (!el || el.id === OVERLAY_ID || el.closest?.(`#${OVERLAY_ID}`)) {
       return false;
     }
-    const style = window.getComputedStyle(el);
+    const win = viewOf(el);
+    const style = win.getComputedStyle(el);
     if (
       style.display === 'none' ||
       style.visibility === 'hidden' ||
@@ -208,11 +254,19 @@
       return false;
     }
 
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 4 || rect.height < 4) {
+    const local = el.getBoundingClientRect();
+    if (local.width < 4 || local.height < 4) {
       return false;
     }
+    if (win !== window) {
+      const fw = win.innerWidth || 0;
+      const fh = win.innerHeight || 0;
+      if (local.bottom <= 0 || local.right <= 0 || local.top >= fh || local.left >= fw) {
+        return false;
+      }
+    }
 
+    const rect = getTopRect(el);
     const vw = window.innerWidth || document.documentElement.clientWidth;
     const vh = window.innerHeight || document.documentElement.clientHeight;
     if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) {
@@ -248,10 +302,22 @@
       if (node.shadowRoot) {
         collectCandidates(node.shadowRoot, out, visitedRoots);
       }
+      // Same-origin iframes (cross-origin frames throw on contentDocument access and are skipped)
+      if (node.tagName === 'IFRAME' || node.tagName === 'FRAME') {
+        try {
+          const doc = node.contentDocument;
+          if (doc?.documentElement) {
+            collectCandidates(doc, out, visitedRoots);
+          }
+        } catch {
+          // Cross-origin frame
+        }
+      }
     }
   }
 
   function findLabelText(el) {
+    const doc = el.ownerDocument || document;
     const aria = cleanText(el.getAttribute('aria-label'));
     if (aria) return aria;
 
@@ -259,14 +325,14 @@
     if (labelledBy) {
       const parts = labelledBy
         .split(/\s+/)
-        .map((id) => cleanText(document.getElementById(id)?.innerText))
+        .map((id) => cleanText(doc.getElementById(id)?.innerText))
         .filter(Boolean);
       if (parts.length > 0) return parts.join(' ');
     }
 
     if (el.id && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) {
       try {
-        const assocLabel = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        const assocLabel = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`);
         if (assocLabel) {
           const text = cleanText(assocLabel.innerText);
           if (text) return text;
@@ -329,7 +395,7 @@
     // Sort roughly top-to-bottom, left-to-right for natural reading order
     const visibleList = Array.from(candidates)
       .filter((el) => isElementVisible(el))
-      .map((el) => ({ el, rect: el.getBoundingClientRect() }))
+      .map((el) => ({ el, rect: getTopRect(el) }))
       .sort((a, b) => {
         const dy = Math.round(a.rect.top / 16) - Math.round(b.rect.top / 16);
         if (dy !== 0) return dy;
@@ -356,6 +422,10 @@
       } else if (el.isContentEditable) {
         value = cleanText(el.innerText).slice(0, 80);
       }
+
+      const expandedAttr = el.getAttribute('aria-expanded');
+      const expanded = expandedAttr === 'true' ? true : expandedAttr === 'false' ? false : undefined;
+      const inFrame = viewOf(el) !== window || undefined;
 
       let checked;
       if (tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) {
@@ -390,6 +460,8 @@
         checked,
         disabled,
         editable: el.isContentEditable || undefined,
+        expanded,
+        inFrame,
         href,
         options: optionsList,
         rect: {
@@ -426,10 +498,11 @@
   }
 
   function setNativeInputValue(el, newValue) {
+    const win = viewOf(el);
     const proto =
       el.tagName === 'TEXTAREA'
-        ? window.HTMLTextAreaElement?.prototype
-        : window.HTMLInputElement?.prototype;
+        ? win.HTMLTextAreaElement?.prototype
+        : win.HTMLInputElement?.prototype;
     const descriptor = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
     if (descriptor && typeof descriptor.set === 'function') {
       descriptor.set.call(el, newValue);
@@ -438,69 +511,369 @@
     }
   }
 
-  function dispatchMouseSequence(el) {
+  function centerOf(el) {
     const rect = el.getBoundingClientRect();
-    const clientX = rect.left + rect.width / 2;
-    const clientY = rect.top + rect.height / 2;
-    const common = {
-      bubbles: true,
-      cancelable: true,
-      view: window,
-      clientX,
-      clientY
-    };
+    return { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
+  }
 
+  function mouseInit(el, extra = {}) {
+    return { bubbles: true, cancelable: true, composed: true, view: viewOf(el), ...centerOf(el), ...extra };
+  }
+
+  function dispatchMouseSequence(el, { button = 0, detail = 1 } = {}) {
+    const init = mouseInit(el, { button, buttons: button === 2 ? 2 : 1, detail });
     try {
-      el.dispatchEvent(new PointerEvent('pointerdown', common));
-      el.dispatchEvent(new MouseEvent('mousedown', common));
-      el.dispatchEvent(new PointerEvent('pointerup', common));
-      el.dispatchEvent(new MouseEvent('mouseup', common));
+      el.dispatchEvent(new PointerEvent('pointerdown', init));
+      el.dispatchEvent(new MouseEvent('mousedown', init));
+      el.dispatchEvent(new PointerEvent('pointerup', { ...init, buttons: 0 }));
+      el.dispatchEvent(new MouseEvent('mouseup', { ...init, buttons: 0 }));
     } catch {
       // Fallback if PointerEvent constructor fails in older contexts
     }
 
+    if (button !== 0) return;
     if (typeof el.click === 'function') {
       el.click();
     } else {
-      el.dispatchEvent(new MouseEvent('click', common));
+      el.dispatchEvent(new MouseEvent('click', init));
     }
   }
 
-  function dispatchKeyPress(target, key) {
-    const keyName = key || 'Enter';
-    const keyCodeMap = {
-      Enter: 13,
-      Tab: 9,
-      Escape: 27,
-      ArrowDown: 40,
-      ArrowUp: 38,
-      ArrowLeft: 37,
-      ArrowRight: 39,
-      Backspace: 8,
-      ' ': 32
-    };
-    const code = keyCodeMap[keyName] || 0;
+  function dispatchHover(el) {
+    const init = mouseInit(el, { buttons: 0 });
+    for (const t of ['pointerover', 'pointerenter', 'pointermove']) {
+      try {
+        el.dispatchEvent(new PointerEvent(t, { ...init, bubbles: t !== 'pointerenter' }));
+      } catch {
+        // Ignore
+      }
+    }
+    for (const t of ['mouseover', 'mouseenter', 'mousemove']) {
+      el.dispatchEvent(new MouseEvent(t, { ...init, bubbles: t !== 'mouseenter' }));
+    }
+  }
+
+  const KEY_CODES = {
+    Enter: 13,
+    Tab: 9,
+    Escape: 27,
+    ArrowDown: 40,
+    ArrowUp: 38,
+    ArrowLeft: 37,
+    ArrowRight: 39,
+    Backspace: 8,
+    Delete: 46,
+    Home: 36,
+    End: 35,
+    PageUp: 33,
+    PageDown: 34,
+    ' ': 32
+  };
+  const KEY_ALIASES = {
+    esc: 'Escape',
+    return: 'Enter',
+    del: 'Delete',
+    up: 'ArrowUp',
+    down: 'ArrowDown',
+    left: 'ArrowLeft',
+    right: 'ArrowRight',
+    pgup: 'PageUp',
+    pgdn: 'PageDown',
+    space: ' ',
+    spacebar: ' ',
+    ctrl: 'Control',
+    control: 'Control',
+    cmd: 'Meta',
+    command: 'Meta',
+    meta: 'Meta',
+    win: 'Meta',
+    option: 'Alt',
+    alt: 'Alt',
+    shift: 'Shift'
+  };
+
+  /** "Control+Shift+Tab" -> { key: 'Tab', ctrlKey, shiftKey, altKey, metaKey } */
+  function parseCombo(input) {
+    const raw = String(input || 'Enter').trim() || 'Enter';
+    const parts = raw === '+' ? ['+'] : raw.split('+').map((p) => p.trim()).filter(Boolean);
+    const mods = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
+    let key = 'Enter';
+    parts.forEach((part, i) => {
+      const name = part.length === 1 ? part : KEY_ALIASES[part.toLowerCase()] || part.replace(/^arrow/i, 'Arrow');
+      const isLast = i === parts.length - 1;
+      if (!isLast && name === 'Control') mods.ctrlKey = true;
+      else if (!isLast && name === 'Shift') mods.shiftKey = true;
+      else if (!isLast && name === 'Alt') mods.altKey = true;
+      else if (!isLast && name === 'Meta') mods.metaKey = true;
+      else if (isLast) key = name.length === 1 && mods.shiftKey ? name.toUpperCase() : name;
+    });
+    return { key, ...mods };
+  }
+
+  function dispatchKeyPress(target, combo) {
+    const { key, ...mods } = parseCombo(combo);
+    const code = KEY_CODES[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
     const init = {
-      key: keyName,
-      code: keyName === ' ' ? 'Space' : keyName,
+      key,
+      code: key === ' ' ? 'Space' : key.length === 1 && /[a-z]/i.test(key) ? `Key${key.toUpperCase()}` : key,
       keyCode: code,
       which: code,
       bubbles: true,
-      cancelable: true
+      cancelable: true,
+      composed: true,
+      ...mods
     };
-    target.dispatchEvent(new KeyboardEvent('keydown', init));
+    const keydownOk = target.dispatchEvent(new KeyboardEvent('keydown', init));
     target.dispatchEvent(new KeyboardEvent('keypress', init));
     target.dispatchEvent(new KeyboardEvent('keyup', init));
+    return { key, keydownOk, ...mods };
+  }
+
+  const FOCUSABLE_SELECTOR =
+    'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"], [contenteditable=""]';
+
+  /** Synthetic Tab does not move focus; emulate it for the DOM fallback. */
+  function moveFocus(from, backwards) {
+    const doc = from?.ownerDocument || document;
+    const list = Array.from(doc.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isElementVisible);
+    if (list.length === 0) return null;
+    const idx = list.indexOf(from);
+    const next = backwards
+      ? list[(idx <= 0 ? list.length : idx) - 1]
+      : list[(idx + 1) % list.length];
+    next?.focus?.();
+    return next;
+  }
+
+  function getActiveTarget() {
+    let active = document.activeElement;
+    // Descend into same-origin iframes / shadow roots holding focus
+    for (let i = 0; i < 6 && active; i += 1) {
+      if ((active.tagName === 'IFRAME' || active.tagName === 'FRAME') && active.contentDocument?.activeElement) {
+        active = active.contentDocument.activeElement;
+      } else if (active.shadowRoot?.activeElement) {
+        active = active.shadowRoot.activeElement;
+      } else {
+        break;
+      }
+    }
+    return active && active !== document.body ? active : document.body || document.documentElement;
+  }
+
+  function getElement(elementId) {
+    const el = elementMap.get(Number(elementId));
+    return el && el.isConnected ? el : null;
+  }
+
+  function scrollToCenter(el) {
+    el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+  }
+
+  function findScrollableAncestor(el, axis) {
+    let node = el;
+    while (node && node.nodeType === 1) {
+      const win = viewOf(node);
+      const style = win.getComputedStyle(node);
+      const overflow = axis === 'x' ? style.overflowX : style.overflowY;
+      const canScroll =
+        axis === 'x' ? node.scrollWidth > node.clientWidth + 2 : node.scrollHeight > node.clientHeight + 2;
+      if (canScroll && /(auto|scroll|overlay)/.test(overflow)) return node;
+      node = node.parentElement || node.getRootNode?.()?.host || null;
+    }
+    return null;
+  }
+
+  function scrollByDirection(target, direction) {
+    const isWindow = !target || target === window;
+    const viewportW = isWindow ? window.innerWidth : target.clientWidth;
+    const viewportH = isWindow ? window.innerHeight : target.clientHeight;
+    const dy = Math.round((viewportH || 700) * 0.78);
+    const dx = Math.round((viewportW || 1000) * 0.78);
+    const scroller = isWindow ? window : target;
+    const fullH = isWindow ? document.documentElement.scrollHeight || document.body.scrollHeight : target.scrollHeight;
+    switch (direction) {
+      case 'up':
+        scroller.scrollBy({ top: -dy, behavior: 'smooth' });
+        break;
+      case 'top':
+        scroller.scrollTo({ top: 0, behavior: 'smooth' });
+        break;
+      case 'bottom':
+        scroller.scrollTo({ top: fullH, behavior: 'smooth' });
+        break;
+      case 'left':
+        scroller.scrollBy({ left: -dx, behavior: 'smooth' });
+        break;
+      case 'right':
+        scroller.scrollBy({ left: dx, behavior: 'smooth' });
+        break;
+      case 'down':
+      default:
+        scroller.scrollBy({ top: dy, behavior: 'smooth' });
+        break;
+    }
+  }
+
+  function syntheticDragAndDrop(source, target) {
+    let dataTransfer = null;
+    try {
+      dataTransfer = new DataTransfer();
+    } catch {
+      dataTransfer = null;
+    }
+    const sInit = mouseInit(source, { dataTransfer, buttons: 1 });
+    const tInit = mouseInit(target, { dataTransfer, buttons: 1 });
+    try {
+      source.dispatchEvent(new PointerEvent('pointerdown', sInit));
+      source.dispatchEvent(new MouseEvent('mousedown', sInit));
+      source.dispatchEvent(new DragEvent('dragstart', sInit));
+      source.dispatchEvent(new DragEvent('drag', sInit));
+      target.dispatchEvent(new PointerEvent('pointermove', tInit));
+      target.dispatchEvent(new MouseEvent('mousemove', tInit));
+      target.dispatchEvent(new DragEvent('dragenter', tInit));
+      target.dispatchEvent(new DragEvent('dragover', tInit));
+      target.dispatchEvent(new DragEvent('drop', tInit));
+      source.dispatchEvent(new DragEvent('dragend', tInit));
+      target.dispatchEvent(new PointerEvent('pointerup', { ...tInit, buttons: 0 }));
+      target.dispatchEvent(new MouseEvent('mouseup', { ...tInit, buttons: 0 }));
+    } catch (error) {
+      return { ok: false, error: `ドラッグ操作を再現できませんでした: ${error?.message || error}` };
+    }
+    return { ok: true };
+  }
+
+  const READ_PAGE_CHUNK = 3000;
+
+  function getReadableText() {
+    const raw = String(document.body?.innerText || '');
+    return raw
+      .split(/\n+/)
+      .map((line) => line.replace(/[ \t ]+/g, ' ').trim())
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  let lastFind = { query: '', index: -1 };
+  const FIND_MARK_ID = '__nano_cu_find_mark__';
+
+  function findTextMatches(query) {
+    const needle = String(query || '').toLowerCase();
+    const matches = [];
+    if (!needle) return matches;
+    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (!parent || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(parent.tagName)) return NodeFilter.FILTER_REJECT;
+        if (parent.closest?.(`#${OVERLAY_ID}`)) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    let node = walker.nextNode();
+    while (node && matches.length < 500) {
+      const text = node.nodeValue || '';
+      const lower = text.toLowerCase();
+      let from = 0;
+      let idx = lower.indexOf(needle, from);
+      while (idx !== -1 && matches.length < 500) {
+        const range = document.createRange();
+        range.setStart(node, idx);
+        range.setEnd(node, idx + needle.length);
+        const rect = range.getBoundingClientRect();
+        if (rect.width > 0 || rect.height > 0) {
+          matches.push({ node, idx, range, context: text });
+        }
+        from = idx + needle.length;
+        idx = lower.indexOf(needle, from);
+      }
+      node = walker.nextNode();
+    }
+    return matches;
+  }
+
+  function markRange(range) {
+    document.getElementById(FIND_MARK_ID)?.remove();
+    const rect = range.getBoundingClientRect();
+    const mark = document.createElement('div');
+    mark.id = FIND_MARK_ID;
+    mark.style.cssText = [
+      'position: fixed',
+      `left: ${rect.left - 2}px`,
+      `top: ${rect.top - 2}px`,
+      `width: ${rect.width + 4}px`,
+      `height: ${rect.height + 4}px`,
+      'background: rgba(250, 204, 21, 0.45)',
+      'outline: 2px solid #f59e0b',
+      'pointer-events: none',
+      'z-index: 2147483646'
+    ].join(';');
+    (document.body || document.documentElement).appendChild(mark);
+    setTimeout(() => mark.remove(), 2500);
+  }
+
+  const DOM_ONLY_INPUT_TYPES = new Set([
+    'date',
+    'datetime-local',
+    'month',
+    'week',
+    'time',
+    'color',
+    'range',
+    'file',
+    'checkbox',
+    'radio',
+    'submit',
+    'button',
+    'reset',
+    'image'
+  ]);
+
+  function prepareType(elementId, { clear = true, probeOnly = false } = {}) {
+    const el = getElement(elementId);
+    if (!el) return { ok: false, error: `入力要素 #${elementId} が見つかりません。` };
+    const tag = el.tagName;
+    const inputType = tag === 'INPUT' ? String(el.type || 'text').toLowerCase() : '';
+    if (tag === 'SELECT' || (tag === 'INPUT' && DOM_ONLY_INPUT_TYPES.has(inputType))) {
+      return { ok: true, mode: 'dom' };
+    }
+    const editable = tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable;
+    if (probeOnly) return { ok: true, mode: editable ? 'trusted' : 'dom' };
+    if (!editable) return { ok: true, mode: 'dom' };
+
+    el.focus?.({ preventScroll: true });
+    if (clear) {
+      if (tag === 'INPUT' || tag === 'TEXTAREA') {
+        try {
+          el.select();
+        } catch {
+          // Some input types do not support selection
+        }
+      } else {
+        const doc = el.ownerDocument;
+        const sel = viewOf(el).getSelection();
+        const range = doc.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } else if (tag === 'INPUT' || tag === 'TEXTAREA') {
+      try {
+        const end = String(el.value || '').length;
+        el.setSelectionRange(end, end);
+      } catch {
+        // Ignore
+      }
+    }
+    return { ok: true, mode: 'trusted' };
   }
 
   async function executeDomAction(action) {
     switch (action.action) {
       case 'click': {
-        const el = elementMap.get(action.elementId);
-        if (!el || !el.isConnected) {
+        const el = getElement(action.elementId);
+        if (!el) {
           return { ok: false, error: `要素 #${action.elementId} が見つからないか DOM から削除されています。` };
         }
-        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+        scrollToCenter(el);
         if (action.useBuiltInViewer !== false) {
           const mediaLink = resolveSupportedMediaLink(el);
           if (mediaLink) {
@@ -509,11 +882,15 @@
             if (opened.intercepted) {
               return {
                 ok: true,
+                handledByViewer: true,
                 detail: opened.detail || `要素 #${action.elementId} を簡易ビュワーで開きました。`,
                 promptNote: opened.promptNote
               };
             }
           }
+        }
+        if (action.viewerOnly) {
+          return { ok: false, handledByViewer: false };
         }
         showActionOverlay(el, `Nano: Click #${action.elementId}`);
         el.focus?.({ preventScroll: true });
@@ -521,12 +898,57 @@
         return { ok: true, detail: `要素 #${action.elementId} をクリックしました。` };
       }
 
+      case 'double_click': {
+        const el = getElement(action.elementId);
+        if (!el) return { ok: false, error: `要素 #${action.elementId} が見つかりません。` };
+        scrollToCenter(el);
+        showActionOverlay(el, `Nano: Double click #${action.elementId}`);
+        dispatchMouseSequence(el, { detail: 1 });
+        dispatchMouseSequence(el, { detail: 2 });
+        el.dispatchEvent(new MouseEvent('dblclick', mouseInit(el, { detail: 2 })));
+        return { ok: true, detail: `要素 #${action.elementId} をダブルクリックしました。` };
+      }
+
+      case 'right_click': {
+        const el = getElement(action.elementId);
+        if (!el) return { ok: false, error: `要素 #${action.elementId} が見つかりません。` };
+        scrollToCenter(el);
+        showActionOverlay(el, `Nano: Right click #${action.elementId}`);
+        dispatchMouseSequence(el, { button: 2 });
+        el.dispatchEvent(new MouseEvent('contextmenu', mouseInit(el, { button: 2, buttons: 2 })));
+        return { ok: true, detail: `要素 #${action.elementId} を右クリック（コンテキストメニュー）しました。` };
+      }
+
+      case 'hover': {
+        const el = getElement(action.elementId);
+        if (!el) return { ok: false, error: `要素 #${action.elementId} が見つかりません。` };
+        scrollToCenter(el);
+        showActionOverlay(el, `Nano: Hover #${action.elementId}`);
+        dispatchHover(el);
+        return {
+          ok: true,
+          detail: `要素 #${action.elementId} にマウスオーバーイベントを送りました（CSS :hover のみのメニューは高信頼入力が必要です）。`
+        };
+      }
+
+      case 'drag': {
+        const source = getElement(action.elementId);
+        const target = getElement(action.targetElementId);
+        if (!source) return { ok: false, error: `ドラッグ元の要素 #${action.elementId} が見つかりません。` };
+        if (!target) return { ok: false, error: `ドロップ先の要素 #${action.targetElementId} が見つかりません。` };
+        scrollToCenter(target);
+        const res = syntheticDragAndDrop(source, target);
+        if (!res.ok) return res;
+        showActionOverlay(target, `Nano: Drop #${action.targetElementId}`);
+        return { ok: true, detail: `要素 #${action.elementId} を要素 #${action.targetElementId} へドラッグ＆ドロップしました。` };
+      }
+
       case 'type': {
-        const el = elementMap.get(action.elementId);
-        if (!el || !el.isConnected) {
+        const el = getElement(action.elementId);
+        if (!el) {
           return { ok: false, error: `入力要素 #${action.elementId} が見つかりません。` };
         }
-        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+        scrollToCenter(el);
         showActionOverlay(el, `Nano: Type #${action.elementId}`);
         el.focus?.({ preventScroll: true });
 
@@ -563,11 +985,11 @@
       }
 
       case 'select': {
-        const el = elementMap.get(action.elementId);
-        if (!el || !el.isConnected || el.tagName !== 'SELECT') {
+        const el = getElement(action.elementId);
+        if (!el || el.tagName !== 'SELECT') {
           return { ok: false, error: `セレクト要素 #${action.elementId} が見つかりません。` };
         }
-        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+        scrollToCenter(el);
         showActionOverlay(el, `Nano: Select #${action.elementId}`);
 
         const targetText = cleanText(action.text).toLowerCase();
@@ -588,40 +1010,82 @@
       }
 
       case 'press_key': {
-        const target = document.activeElement && document.activeElement !== document.body
-          ? document.activeElement
-          : document.body || document.documentElement;
-        dispatchKeyPress(target, action.key || 'Enter');
-        if ((action.key || 'Enter') === 'Enter' && target?.closest?.('form')) {
-          const form = target.closest('form');
+        if (action.elementId) {
+          const el = getElement(action.elementId);
+          if (!el) return { ok: false, error: `要素 #${action.elementId} が見つかりません。` };
+          scrollToCenter(el);
+          el.focus?.({ preventScroll: true });
+        }
+        const target = getActiveTarget();
+        const pressed = dispatchKeyPress(target, action.key || 'Enter');
+        const noMods = !pressed.ctrlKey && !pressed.altKey && !pressed.metaKey;
+        if (pressed.key === 'Enter' && noMods && target?.closest?.('form')) {
           try {
-            form.requestSubmit?.();
+            target.closest('form').requestSubmit?.();
           } catch {
             // Ignore submit restrictions
           }
+        } else if (pressed.key === 'Tab' && noMods && pressed.keydownOk) {
+          moveFocus(target, pressed.shiftKey);
+        } else if (pressed.key.toLowerCase() === 'a' && (pressed.ctrlKey || pressed.metaKey)) {
+          if (typeof target.select === 'function') target.select();
+          else viewOf(target).getSelection?.().selectAllChildren?.(target.isContentEditable ? target : document.body);
         }
         return { ok: true, detail: `キー "${action.key || 'Enter'}" を押下しました。` };
       }
 
       case 'scroll': {
-        const vh = window.innerHeight || document.documentElement.clientHeight || 700;
-        const delta = Math.round(vh * 0.78);
-        switch (action.direction) {
-          case 'up':
-            window.scrollBy({ top: -delta, behavior: 'smooth' });
-            break;
-          case 'top':
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-            break;
-          case 'bottom':
-            window.scrollTo({ top: document.documentElement.scrollHeight || document.body.scrollHeight, behavior: 'smooth' });
-            break;
-          case 'down':
-          default:
-            window.scrollBy({ top: delta, behavior: 'smooth' });
-            break;
+        let target = null;
+        if (action.elementId) {
+          const el = getElement(action.elementId);
+          if (!el) return { ok: false, error: `要素 #${action.elementId} が見つかりません。` };
+          const axis = action.direction === 'left' || action.direction === 'right' ? 'x' : 'y';
+          target = findScrollableAncestor(el, axis);
+          if (!target) {
+            scrollToCenter(el);
+            return { ok: true, detail: `要素 #${action.elementId} が表示されるようにスクロールしました。` };
+          }
         }
-        return { ok: true, detail: `${action.direction || 'down'} 方向にスクロールしました。` };
+        scrollByDirection(target, action.direction);
+        return {
+          ok: true,
+          detail: `${action.direction || 'down'} 方向に${target ? `要素 #${action.elementId} の領域を` : ''}スクロールしました。`
+        };
+      }
+
+      case 'read_page': {
+        const text = getReadableText();
+        const total = Math.max(1, Math.ceil(text.length / READ_PAGE_CHUNK));
+        const page = Math.max(1, Math.min(total, Number(action.page) || 1));
+        const chunk = text.slice((page - 1) * READ_PAGE_CHUNK, page * READ_PAGE_CHUNK);
+        return {
+          ok: true,
+          detail: `ページ本文を読み取りました（${page} / ${total}、全 ${text.length} 文字）。`,
+          promptNote: `本文 ${page}/${total}`,
+          pageText: { page, total, text: chunk }
+        };
+      }
+
+      case 'find_text': {
+        const query = String(action.text || '').trim();
+        if (!query) return { ok: false, error: 'find_text には検索する text が必要です。' };
+        const matches = findTextMatches(query);
+        if (matches.length === 0) {
+          lastFind = { query, index: -1 };
+          return { ok: true, detail: `「${query}」はページ内に見つかりませんでした。`, promptNote: `「${query}」: 0 件` };
+        }
+        const nextIndex = lastFind.query === query ? (lastFind.index + 1) % matches.length : 0;
+        lastFind = { query, index: nextIndex };
+        const m = matches[nextIndex];
+        m.node.parentElement?.scrollIntoView({ behavior: 'instant', block: 'center' });
+        markRange(m.range);
+        const ctxStart = Math.max(0, m.idx - 40);
+        const context = cleanText(m.context.slice(ctxStart, m.idx + query.length + 40));
+        return {
+          ok: true,
+          detail: `「${query}」を ${matches.length} 件中 ${nextIndex + 1} 件目へスクロールしました。`,
+          promptNote: `「${query}」${matches.length}件中${nextIndex + 1}件目: …${context}…`
+        };
       }
 
       default:
@@ -646,6 +1110,41 @@
       } catch (error) {
         sendResponse({ ok: false, error: error?.message || String(error) });
       }
+      return false;
+    }
+
+    if (message.type === MSG.RESOLVE_ELEMENT_POINT) {
+      const el = getElement(message.elementId);
+      if (!el) {
+        sendResponse({ ok: false, error: `要素 #${message.elementId} が見つからないか DOM から削除されています。` });
+        return false;
+      }
+      scrollToCenter(el);
+      const rect = getTopRect(el);
+      const vw = window.innerWidth || document.documentElement.clientWidth;
+      const vh = window.innerHeight || document.documentElement.clientHeight;
+      // Clamp into the viewport so large elements still receive the pointer
+      const x = Math.min(Math.max(rect.left + rect.width / 2, 1), vw - 2);
+      const y = Math.min(Math.max(rect.top + rect.height / 2, 1), vh - 2);
+      if (message.label) showActionOverlay(el, `Nano: ${message.label} #${message.elementId}`);
+      sendResponse({ ok: true, x: Math.round(x), y: Math.round(y), tag: el.tagName.toLowerCase() });
+      return false;
+    }
+
+    if (message.type === MSG.PREPARE_TYPE) {
+      sendResponse(prepareType(message.elementId, { clear: message.clear !== false, probeOnly: Boolean(message.probeOnly) }));
+      return false;
+    }
+
+    if (message.type === MSG.FOCUS_ELEMENT) {
+      const el = getElement(message.elementId);
+      if (!el) {
+        sendResponse({ ok: false, error: `要素 #${message.elementId} が見つかりません。` });
+        return false;
+      }
+      scrollToCenter(el);
+      el.focus?.({ preventScroll: true });
+      sendResponse({ ok: true });
       return false;
     }
 

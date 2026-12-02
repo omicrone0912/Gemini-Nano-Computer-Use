@@ -123,6 +123,18 @@ export function assessActionRisk(action, snapshot, options = {}) {
 
   const target = findElementById(snapshot, action.elementId);
 
+  if (action.action === 'press_key' && /^enter$/i.test(String(action.key || '').trim()) && target) {
+    const combined = buildElementTextSummary(target);
+    const matchedKeyword = SENSITIVE_KEYWORDS.find((kw) => combined.includes(kw));
+    if (matchedKeyword) {
+      const label = target.label || target.placeholder || `#${target.id}`;
+      return {
+        level: 'confirm',
+        reason: `「${label}」で Enter を押すと送信・購入・削除などが確定する可能性があるため確認が必要です。`
+      };
+    }
+  }
+
   if (action.action === 'type') {
     if (target?.inputType === 'password') {
       return {
@@ -138,7 +150,25 @@ export function assessActionRisk(action, snapshot, options = {}) {
     }
   }
 
-  if (action.action === 'click' && target) {
+  if (action.action === 'handle_dialog' && action.accept !== false) {
+    const dialog = snapshot?.dialog;
+    if (dialog?.type === 'beforeunload') {
+      return {
+        level: 'confirm',
+        reason: 'ページ離脱の確認ダイアログで「OK」を押すと、入力中の内容が失われる可能性があります。'
+      };
+    }
+    const message = String(dialog?.message || '').toLowerCase();
+    const matchedKeyword = SENSITIVE_KEYWORDS.find((kw) => message.includes(kw));
+    if (matchedKeyword && dialog?.type !== 'alert') {
+      return {
+        level: 'confirm',
+        reason: `ダイアログ「${String(dialog.message).slice(0, 80)}」で OK を押すと、送信・購入・削除などが確定する可能性があります。`
+      };
+    }
+  }
+
+  if ((action.action === 'click' || action.action === 'double_click') && target) {
     const combined = buildElementTextSummary(target);
     const matchedKeyword = SENSITIVE_KEYWORDS.find((kw) => combined.includes(kw));
     const isSubmitButton = target.tag === 'button' && target.inputType === 'submit';
@@ -164,7 +194,9 @@ export function getActionSignature(action) {
     key: action.key ?? null,
     direction: action.direction ?? null,
     url: action.url ?? null,
-    tabIndex: action.tabIndex ?? null
+    tabIndex: action.tabIndex ?? null,
+    targetElementId: action.targetElementId ?? null,
+    page: action.page ?? null
   });
 }
 

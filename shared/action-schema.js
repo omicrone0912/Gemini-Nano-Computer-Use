@@ -19,19 +19,23 @@ export const ACTION_RESPONSE_SCHEMA = Object.freeze({
     },
     elementId: {
       type: 'integer',
-      description: 'click / type / select で操作対象にする要素番号ID'
+      description: 'click / double_click / right_click / hover / type / select / drag(ドラッグ元) / press_key・scroll(任意) で操作対象にする要素番号ID'
+    },
+    targetElementId: {
+      type: 'integer',
+      description: 'drag のドロップ先の要素番号ID'
     },
     text: {
       type: 'string',
-      description: 'type で入力する文字列、または select で選択する選択肢の値/表示ラベル'
+      description: 'type で入力する文字列、select の選択肢、find_text の検索語、prompt ダイアログへの入力値'
     },
     key: {
       type: 'string',
-      description: 'press_key で押すキー名（例: Enter, Tab, Escape, ArrowDown）'
+      description: 'press_key で押すキー（例: Enter, Tab, Escape, ArrowDown, Control+A, Shift+Tab）'
     },
     direction: {
       type: 'string',
-      enum: ['up', 'down', 'top', 'bottom'],
+      enum: ['up', 'down', 'top', 'bottom', 'left', 'right'],
       description: 'scroll の方向'
     },
     url: {
@@ -56,7 +60,11 @@ export const ACTION_RESPONSE_SCHEMA = Object.freeze({
     },
     page: {
       type: 'integer',
-      description: 'read_pdf で読み込むページ番号（1始まり）'
+      description: 'read_pdf / read_page で読み込むページ番号（1始まり）'
+    },
+    accept: {
+      type: 'boolean',
+      description: 'handle_dialog で OK (true) / キャンセル (false) のどちらを押すか'
     },
     tabIndex: {
       type: 'integer',
@@ -92,13 +100,40 @@ const ACTION_ALIASES = Object.freeze({
   export_pdf: 'download_page_pdf',
   inspect_pdf: 'read_pdf',
   pdf_read: 'read_pdf',
+  mouseover: 'hover',
+  mouse_over: 'hover',
+  hover_over: 'hover',
+  move_mouse: 'hover',
+  dblclick: 'double_click',
+  doubleclick: 'double_click',
+  rightclick: 'right_click',
+  contextmenu: 'right_click',
+  context_menu: 'right_click',
+  drag_and_drop: 'drag',
+  drag_drop: 'drag',
+  dnd: 'drag',
+  refresh: 'reload',
+  reload_page: 'reload',
+  read: 'read_page',
+  read_text: 'read_page',
+  get_text: 'read_page',
+  extract_text: 'read_page',
+  get_page_text: 'read_page',
+  find: 'find_text',
+  find_in_page: 'find_text',
+  search_text: 'find_text',
+  search_page: 'find_text',
+  accept_dialog: 'handle_dialog',
+  dismiss_dialog: 'handle_dialog',
+  cancel_dialog: 'handle_dialog',
+  dialog: 'handle_dialog',
   new_tab: 'open_tab',
   create_tab: 'open_tab',
   select_tab: 'switch_tab',
   focus_tab: 'switch_tab'
 });
 
-const VALID_DIRECTIONS = new Set(['up', 'down', 'top', 'bottom']);
+const VALID_DIRECTIONS = new Set(['up', 'down', 'top', 'bottom', 'left', 'right']);
 
 /**
  * Extract the outermost JSON object from raw model output,
@@ -497,7 +532,29 @@ const ELEMENT_ID_KEYS = Object.freeze([
   'id'
 ]);
 
-const ELEMENTS_REQUIRING_ID = new Set(['click', 'type', 'select']);
+const ELEMENTS_REQUIRING_ID = new Set(['click', 'double_click', 'right_click', 'hover', 'type', 'select']);
+
+const DRAG_SOURCE_KEYS = Object.freeze(['elementId', 'element_id', 'elementID', 'source', 'sourceId', 'source_id', 'from', 'fromElementId', 'from_element_id', 'element']);
+const DRAG_TARGET_KEYS = Object.freeze(['targetElementId', 'target_element_id', 'targetId', 'target_id', 'target', 'to', 'toElementId', 'to_element_id', 'destination', 'dropTarget', 'drop_target']);
+
+function pickFromKeys(parsed, keys) {
+  for (const key of keys) {
+    if (parsed[key] === undefined || parsed[key] === null || parsed[key] === '') continue;
+    const id = toOptionalPositiveInt(parsed[key]);
+    if (id !== undefined) return id;
+  }
+  return undefined;
+}
+
+function toOptionalBoolean(value) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value !== 'string') return undefined;
+  const v = value.trim().toLowerCase();
+  if (['true', 'ok', 'yes', 'accept', 'confirm', 'はい', 'ok を押す'].includes(v)) return true;
+  if (['false', 'cancel', 'no', 'dismiss', 'reject', 'いいえ', 'キャンセル'].includes(v)) return false;
+  return undefined;
+}
 
 function pickElementId(parsed) {
   for (const key of ELEMENT_ID_KEYS) {
@@ -619,7 +676,12 @@ export function parseActionResponse(rawText, { elements = null } = {}) {
     action: normalizedAction
   };
 
-  let elementId = pickElementId(parsed);
+  let elementId =
+    normalizedAction === 'drag' ? pickFromKeys(parsed, DRAG_SOURCE_KEYS) : pickElementId(parsed);
+  if (normalizedAction === 'drag') {
+    const targetElementId = pickFromKeys(parsed, DRAG_TARGET_KEYS);
+    if (targetElementId !== undefined) action.targetElementId = targetElementId;
+  }
   if (elementId === undefined && ELEMENTS_REQUIRING_ID.has(normalizedAction)) {
     elementId = inferElementId(
       normalizedAction,
@@ -631,7 +693,7 @@ export function parseActionResponse(rawText, { elements = null } = {}) {
     action.elementId = elementId;
   }
 
-  const textValue = parsed.text ?? parsed.value ?? parsed.input ?? parsed.content;
+  const textValue = parsed.text ?? parsed.value ?? parsed.input ?? parsed.content ?? parsed.query ?? parsed.search;
   if (textValue !== undefined && textValue !== null && typeof textValue !== 'object') {
     action.text = String(textValue);
   }
@@ -654,6 +716,12 @@ export function parseActionResponse(rawText, { elements = null } = {}) {
     if (Number.isFinite(msNum)) {
       action.ms = Math.min(5000, Math.max(200, Math.round(msNum)));
     }
+  }
+
+  if (normalizedAction === 'handle_dialog') {
+    const explicit = toOptionalBoolean(parsed.accept ?? parsed.confirm ?? parsed.ok);
+    action.accept =
+      explicit !== undefined ? explicit : !['dismiss_dialog', 'cancel_dialog'].includes(rawAction);
   }
 
   if (typeof parsed.submit === 'boolean') {
@@ -687,8 +755,26 @@ export function parseActionResponse(rawText, { elements = null } = {}) {
   // Action-specific required fields & sensible defaults
   switch (normalizedAction) {
     case 'click':
+    case 'double_click':
+    case 'right_click':
+    case 'hover':
       if (!action.elementId) {
-        throw new Error('click アクションには正の整数 elementId が必要です。');
+        throw new Error(`${normalizedAction} アクションには正の整数 elementId が必要です。`);
+      }
+      break;
+    case 'drag':
+      if (!action.elementId || !action.targetElementId) {
+        throw new Error('drag アクションにはドラッグ元 elementId とドロップ先 targetElementId（どちらも正の整数）が必要です。');
+      }
+      break;
+    case 'find_text':
+      if (!action.text || !action.text.trim()) {
+        throw new Error('find_text アクションには検索する text が必要です。');
+      }
+      break;
+    case 'read_page':
+      if (!action.page) {
+        action.page = 1;
       }
       break;
     case 'type':

@@ -171,3 +171,39 @@ test('parseActionResponse still rejects output without an action and quotes the 
   assert.throws(() => parseActionResponse('{"complete": false, "thought":"x"}'), /"action".*指定されていません/);
   assert.throws(() => parseActionResponse('{}'), /"action".*指定されていません/);
 });
+
+test('parseActionResponse supports the extended browser actions', () => {
+  assert.deepEqual(
+    pick(parseActionResponse('{"thought":"x","action":"dblclick","elementId":3}'), ['action', 'elementId']),
+    { action: 'double_click', elementId: 3 }
+  );
+  assert.equal(parseActionResponse('{"thought":"x","action":"right-click","elementId":3}').action, 'right_click');
+  assert.equal(parseActionResponse('{"thought":"x","action":"mouseover","elementId":3}').action, 'hover');
+  assert.equal(parseActionResponse('{"thought":"x","action":"refresh"}').action, 'reload');
+
+  const drag = parseActionResponse('{"thought":"x","action":"drag_and_drop","from":4,"to":"[9]"}');
+  assert.deepEqual(pick(drag, ['action', 'elementId', 'targetElementId']), { action: 'drag', elementId: 4, targetElementId: 9 });
+  const drag2 = parseActionResponse('{"thought":"x","action":"drag","elementId":4,"target":7}');
+  assert.equal(drag2.targetElementId, 7);
+  assert.throws(() => parseActionResponse('{"thought":"x","action":"drag","elementId":4}'), /targetElementId/);
+
+  const read = parseActionResponse('{"thought":"x","action":"read_page"}');
+  assert.equal(read.page, 1);
+  const find = parseActionResponse('{"thought":"x","action":"find","query":"料金"}');
+  assert.deepEqual(pick(find, ['action', 'text']), { action: 'find_text', text: '料金' });
+  assert.throws(() => parseActionResponse('{"thought":"x","action":"find_text"}'), /text/);
+
+  assert.equal(parseActionResponse('{"thought":"x","action":"handle_dialog","accept":false}').accept, false);
+  assert.equal(parseActionResponse('{"thought":"x","action":"handle_dialog","accept":"OK"}').accept, true);
+  assert.equal(parseActionResponse('{"thought":"x","action":"dismiss_dialog"}').accept, false);
+  assert.equal(parseActionResponse('{"thought":"x","action":"accept_dialog"}').accept, true);
+
+  const key = parseActionResponse('{"thought":"x","action":"press_key","key":"Control+A","elementId":5}');
+  assert.deepEqual(pick(key, ['key', 'elementId']), { key: 'Control+A', elementId: 5 });
+  assert.equal(parseActionResponse('{"thought":"x","action":"scroll","direction":"right","elementId":2}').direction, 'right');
+  assert.throws(() => parseActionResponse('{"thought":"x","action":"hover"}'), /hover アクションには正の整数 elementId/);
+});
+
+function pick(obj, keys) {
+  return Object.fromEntries(keys.map((k) => [k, obj[k]]));
+}
